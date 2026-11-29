@@ -1,9 +1,11 @@
-//! The files `captions-wasm`'s `render` must give, byte for byte, are what `sonisub render` writes:
-//! every case of `captions-wasm/tests/cases` against `captions-wasm/tests/expected`.
+//! `sonisub render` writes, byte for byte, what `captions-wasm`'s `render` gives: every case of
+//! `tests/render/cases.rs` against `tests/render/expected`. Both are copies of capt-rust's
+//! `captions-wasm/tests/cases/mod.rs` and `captions-wasm/tests/expected` at the `captions` version in
+//! `Cargo.toml` (CI checks), so a new `captions` version brings its copy along.
 //!
 //! `BLESS=1 cargo test --test wasm_render` rewrites the expected files; read the diff first.
 
-#[path = "../captions-wasm/tests/cases/mod.rs"]
+#[path = "render/cases.rs"]
 mod cases;
 
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ fn every_render_case_is_what_the_command_line_writes() {
             .unwrap();
         assert!(out.status.success(), "{} {}: {}", c.name, c.format, String::from_utf8_lossy(&out.stderr));
         let written = std::fs::read(dir.path().join(format!("out.{}", c.ext))).unwrap();
-        let expected = root.join("captions-wasm/tests/expected").join(format!("{}.{}", c.name, c.ext));
+        let expected = root.join("tests/render/expected").join(format!("{}.{}", c.name, c.ext));
         if bless {
             std::fs::write(&expected, &written).unwrap();
         }

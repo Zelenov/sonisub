@@ -162,6 +162,8 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "captions"
 version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f419d918a1df80b0286c4b669a015d9e0066d9d6ce4b521d0f2afb0f482967f4"
 dependencies = [
  "serde",
  "serde_json",

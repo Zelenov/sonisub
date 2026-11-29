@@ -4,11 +4,12 @@ This file is what an agent needs to build, test and ship sonisub without a human
 
 ## Layout
 
-A Cargo workspace of two crates: `sonisub` (the root) and `captions/`.
+One crate, `sonisub`. The subtitle formats and the CAPT format are the `captions` crate from crates.io,
+developed in its own repository, `Zelenov/capt-rust` (with `captions-wasm`, the browser package, and the
+CAPT spec `docs/capt.md`). Golden tests of `captions` on real Soniox transcripts stay here
+(`tests/formats.rs`, `tests/outputs.rs`, `tests/capt.rs`). A change to how cues are cut or files are
+written is a capt-rust issue and PR; sonisub then moves to that `captions` version.
 
-- `captions/` — its own crate (`captions` on crates.io): `Word`, `cues` (the layout rules: words → cues),
-  and the writers `srt`, `vtt`, `ass`, `premiere`. No network, no ffmpeg, nothing about Soniox.
-  Unit tests in `captions/tests/`; golden tests against the fixtures stay in `tests/formats.rs`.
 - `src/job.rs` — one file: media → audio → Soniox → `.srt` / `.vtt` / `.ass` / `.premiere.json`, cleanup;
   `job::process`, `Options`, `Outcome`, `write_outputs`.
 - `src/batch.rs` — folders into a list of files and a plan. `src/usage.rs` — what was spent.
@@ -21,7 +22,10 @@ A Cargo workspace of two crates: `sonisub` (the root) and `captions/`.
 - `src/main.rs`, `src/cli.rs` — the `sonisub` command line (feature `cli`).
 - `tests/` — integration tests against a mock Soniox; `tests/fixtures/` — real Soniox output with
   its media and the expected `.srt` / `.premiere.json` (made by `scripts/make-fixture.sh`);
-  `tests/live.rs` — the one real Soniox round trip (`#[ignore]`).
+  `tests/live.rs` — the one real Soniox round trip (`#[ignore]`); `tests/render/` — a copy of
+  capt-rust's `captions-wasm/tests/cases/mod.rs` and `tests/expected` at the `captions` version in
+  `Cargo.lock` (CI diffs them against that capt-rust tag), checked against `sonisub render` by
+  `tests/wasm_render.rs`. Moving to a new `captions` version copies them along.
 - `premiere-plugin/` — a Premiere Pro UXP panel (JavaScript) that imports `.premiere.json`
   transcripts. Nothing tests it automatically; a change to it is checked by the owner by hand.
 - `.claude/skills/` — project skills (nightly, review-gate, readme, create-release-version).
@@ -33,12 +37,6 @@ A Cargo workspace of two crates: `sonisub` (the root) and `captions/`.
   release PR, convert it to a draft.
 
 Features: `cli` (default; clap, ctrlc, the binary), none (the library alone; frename uses this).
-
-`default-members` lists both crates, so every command below covers both. `captions` has its own
-`version` in `captions/Cargo.toml`: a change to `captions/src` bumps it in the same PR (third number
-for fixes, second for features or a breaking change), and sonisub's dependency line follows a minor
-bump. `release.yml` publishes `captions` before `sonisub` and fails when a `captions` version already
-on crates.io differs from `captions/src`.
 
 ## Commands
 
