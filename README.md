@@ -160,7 +160,7 @@ show an uploaded subtitle word by word like its own captions, plus places and it
 a subtitle file.
 
 `sonisub render` makes the same files without Soniox: from a CAPT file (`-t capt` writes `clip.capt`, the whole
-transcript as small text you can read and edit, see [docs/capt.md](docs/capt.md)), or from words saved as JSON
+transcript as small text you can read and edit, see [the CAPT format](https://github.com/Zelenov/capt-rust/blob/main/docs/capt.md)), or from words saved as JSON
 (`[{"text": "Hello,", "start": 120, "end": 480, "speaker": "1"}, ...]`, times in milliseconds). It takes `-t`, `-o`,
 `-f` and the layout options.
 
@@ -208,7 +208,7 @@ Exit codes: `0` ok, `1` some files failed, `2` fatal (key/balance/usage), `130` 
 sonisub = { version = "0.10", default-features = false }
 ```
 
-Subtitle formats live in the [`captions`](captions/README.md) crate, re-exported as `sonisub::captions`:
+Subtitle formats live in the [`captions`](https://crates.io/crates/captions) crate ([capt-rust](https://github.com/Zelenov/capt-rust)), re-exported as `sonisub::captions`:
 `soniox::words(&transcript)` gives the words, `captions::vtt::build(&words, &layout)` and the others lay them out.
 `soniox::capt(&transcript)` makes a CAPT file (`captions::capt::Doc`; `write`, `parse`, `to_words`).
 
@@ -232,29 +232,10 @@ goes backwards. `fraction: None`: the media's length is not known yet, show a bu
 transcribing: the estimate has run out, say "finishing". The callback runs on the job's threads: send the value
 over a channel to your UI.
 
-### In the browser: captions-wasm
+### In the browser
 
-`captions-wasm` is the `captions` crate compiled to WebAssembly, for web pages and Node: an ES module with
-TypeScript types that turns a CAPT file into every format above, byte for byte what `sonisub render` writes, and
-gives a preview what it needs. No network, no Soniox. Its version is the `captions` version. Every release carries
-it as `captions-wasm-<version>.tgz`; install it from the release:
-
-```sh
-npm i https://github.com/Zelenov/sonisub/releases/download/v0.9.1/captions-wasm-0.3.1.tgz
-```
-
-```js
-import init, { parse, formats, render, layout } from "captions-wasm";
-await init();
-const { text, fileName } = render(capt, "srt", {}); // the .srt sonisub writes, and "clip.srt"
-```
-
-`parse(capt)` sums a file up or lists its problems by line; `formats()` lists every format with the options
-`captions` takes for it (types, defaults, limits); `layout(capt, format, options)` gives the cues with every word
-and piece (syllable) timed and placed, the ADR rows, or the Premiere transcript; `mergeSpeakers(capt, { 3: 1 })`
-gives the file with speaker 3 made speaker 1. See
-[captions-wasm/README.md](captions-wasm/README.md). To build it: `wasm-pack build --release --target web` in
-`captions-wasm/` (needs [wasm-pack](https://github.com/drager/wasm-pack) and the `wasm32-unknown-unknown` target).
+The same formats in web pages and Node: [`captions-wasm`](https://github.com/Zelenov/capt-rust/blob/main/captions-wasm/README.md),
+from [capt-rust](https://github.com/Zelenov/capt-rust), gives byte for byte what `sonisub render` writes.
 
 Code layout, tests, building and releases: [docs/development.md](docs/development.md).
 

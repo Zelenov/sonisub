@@ -1,2 +1,2 @@
 tests/fixtures/** -text
-captions-wasm/tests/expected/** -text
+tests/render/expected/** -text

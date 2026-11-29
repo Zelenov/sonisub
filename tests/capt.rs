@@ -100,15 +100,6 @@ fn the_premiere_transcript_from_capt_has_the_same_speakers_words_and_times() {
 }
 
 #[test]
-fn the_example_of_the_spec_reads_and_writes_back() {
-    let spec = std::fs::read_to_string(common::fixture("../../docs/capt.md")).unwrap().replace("\r\n", "\n");
-    let example = spec.split("```\n").nth(1).unwrap();
-    let doc = Doc::parse(example).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(doc.write(), example);
-    assert_eq!(doc.blocks.len(), 3);
-}
-
-#[test]
 fn every_token_unsure_still_writes_a_readable_file() {
     for name in NAMES {
         let mut t = common::transcript_of(name);

@@ -1,7 +1,8 @@
 //! What `render` is checked on: a CAPT fixture of `tests/fixtures`, a format, options as
 //! JavaScript gives them, and the same options as `sonisub render` arguments. The expected file
-//! `tests/expected/<name>.<ext>` is what the command line writes: sonisub's `tests/wasm_render.rs`
-//! checks that (`BLESS=1` rewrites them), `tests/node.rs` that `render` gives it byte for byte.
+//! `tests/expected/<name>.<ext>` is what the command line writes: `tests/node.rs` checks that `render`
+//! gives it byte for byte (`BLESS=1` rewrites them), sonisub's `tests/wasm_render.rs` that its copy of
+//! these cases and files is what `sonisub render` writes.
 
 #![allow(dead_code)]
 
