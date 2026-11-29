@@ -2,18 +2,26 @@
 
 <img src="https://raw.githubusercontent.com/Zelenov/sonisub/main/docs/icon/sonisub-256.png" align="left" width="128" height="128" alt="sonisub icon">
 
-Generate subtitles (`.srt`, WebVTT, ASS, TTML, YouTube's SBV and YTT, LRC), plain text transcripts, Fairlight ADR cue lists and
-Premiere Pro transcripts for video and audio files with
-[Soniox](https://soniox.com) speech-to-text.
-One self-contained binary: no Python, no ffmpeg required.
+Subtitles for your videos and audio, from one command. Point sonisub at a clip or a whole folder of
+footage and it writes subtitles next to every file: speakers told apart, many languages, even mixed in
+one clip.
 
 <br clear="left">
 
-```
-sonisub clip.MP4
+```sh
+sonisub clip.MP4      # clip.srt next to the video
+sonisub E:/Footage -r # every video in the folder and its subfolders
 ```
 
-![sonisub in a terminal](docs/sonisub-screenshot.png)
+What it can make:
+
+- **Subtitles**: SRT, WebVTT, ASS (a colour per speaker, word-by-word karaoke), TTML, YouTube's SBV and YTT, LRC.
+- **Premiere Pro transcripts**: text-based editing, captions and search on the clip.
+- **DaVinci Resolve** Fairlight ADR cue lists.
+- **Plain text transcripts** to read and search.
+
+Speech recognition is [Soniox](https://soniox.com): you need your own Soniox API key and pay Soniox about
+$0.10 per hour of audio. `-n` shows what a folder will cost before anything is sent, and a file is never paid for twice.
 
 ## Download
 
@@ -25,30 +33,21 @@ Get the build for your system from [Releases](https://github.com/Zelenov/sonisub
 | Linux x64 | `sonisub-linux-x64-vX.Y.Z.tar.gz` |
 | macOS (Apple Silicon) | `sonisub-macos-arm64-vX.Y.Z.tar.gz` |
 
-Unpack it and put `sonisub` / `sonisub.exe` anywhere on `PATH`. On macOS, if the binary is blocked as
-downloaded from the internet, run `xattr -d com.apple.quarantine sonisub` once.
+Unpack it and put `sonisub` / `sonisub.exe` anywhere on `PATH`. Nothing else to install. On macOS, if the
+binary is blocked as downloaded from the internet, run `xattr -d com.apple.quarantine sonisub` once.
 
-## How it works
-
-Pipeline per file:
-
-1. **Extract** the audio track (MP4/MOV/M4A/MKV with AAC, plus MP3, WAV, FLAC, OGG...) with the built-in
-   decoder, downmix to mono, resample to 16 kHz and encode FLAC into a temp dir.
-   If the built-in decoder can't handle the file and `ffmpeg` is on `PATH`, it is used instead.
-2. **Upload** to Soniox, **transcribe** (`stt-async-v3`, speaker diarization, language identification).
-3. **Build subtitles**: cues break on sentence ends, pauses, speaker changes and at commas when a cue is full;
-   lines are balanced; nothing exceeds `--max-line` × `--max-lines`.
-4. **Clean up**: the temp audio and the Soniox file and transcription are deleted — also on errors and Ctrl+C.
-   The transcript itself is kept next to the output as `clip.soniox.json` (`--no-json` to drop it): other
-   formats and layouts are made from it later without paying again.
-
-## Build from source
-
-`cargo install --path .`, or copy `target/release/sonisub(.exe)` anywhere on `PATH`.
+With Rust installed you can build it instead: `cargo install sonisub`.
 
 ## API key
 
-Set `SONIOX_API_KEY` (or pass `--api-key`). The key is checked before any file is processed.
+Create a key in the [Soniox console](https://console.soniox.com) and set `SONIOX_API_KEY` (or pass `--api-key`).
+
+## What happens to your files
+
+sonisub takes the audio track from the file (MP4, MOV, MKV, M4A, MP3, WAV, FLAC, OGG...; `ffmpeg`, if you have
+it, covers anything else), uploads it to Soniox, and writes the subtitles. The uploaded audio and Soniox's copy
+of the transcription are deleted afterwards, also on errors and Ctrl+C. The transcript is kept next to your file
+as `clip.soniox.json` (`--no-json` to drop it), so other formats and layouts are made from it later for free.
 
 ## Examples
 
@@ -203,24 +202,10 @@ Network errors, 429 and 5xx are retried with backoff.
 
 Exit codes: `0` ok, `1` some files failed, `2` fatal (key/balance/usage), `130` interrupted.
 
-## Code layout
-
-| Module | Does |
-|---|---|
-| `src/job.rs` | **one file**: media → audio → Soniox → every output, cleanup. `job::process(input, output, &Options, client)` |
-| `src/audio.rs` | audio track → 16 kHz mono FLAC (built-in decoder or ffmpeg) |
-| `src/soniox.rs` | Soniox REST client, error types, remote cleanup guard; `soniox::words` reads a transcript as words |
-| `src/languages.rs` | language codes `-l` takes, from Soniox (`languages::fetch(client)`) |
-| `captions/` | the [`captions`](captions/README.md) crate: words → cues → every subtitle format, and the CAPT format; no Soniox |
-| `captions-wasm/` | `captions` in the browser (WebAssembly, an npm package); see below |
-| `src/srt.rs`, `src/premiere.rs` | a Soniox transcript straight to SRT / Premiere Pro transcript, through `captions` |
-| `src/cancel.rs` | Ctrl+C flag and per-job `CancelToken` |
-| `src/main.rs`, `src/cli.rs`, `src/ui.rs` | command line only: arguments, the list of files, log, stopping on fatal errors, the batch bar and its ETA |
-
-### As a library
+## As a library
 
 ```toml
-sonisub = { version = "0.9", default-features = false }
+sonisub = { version = "0.10", default-features = false }
 ```
 
 Subtitle formats live in the [`captions`](captions/README.md) crate, re-exported as `sonisub::captions`:
@@ -271,49 +256,8 @@ gives the file with speaker 3 made speaker 1. See
 [captions-wasm/README.md](captions-wasm/README.md). To build it: `wasm-pack build --release --target web` in
 `captions-wasm/` (needs [wasm-pack](https://github.com/drager/wasm-pack) and the `wasm32-unknown-unknown` target).
 
-## Tests
-
-```sh
-cargo test                            # offline: subtitles, audio, the whole job against a mock Soniox
-cargo test --test live -- --ignored   # real Soniox round trip (needs SONIOX_API_KEY)
-cd captions-wasm && wasm-pack test --node   # captions-wasm gives what sonisub render writes
-```
-
-`tests/fixtures` is real Soniox output, made with Soniox TTS by `scripts/make-fixture.sh`:
-`dialog` (English voices plus a Russian and a Spanish line), `punctuation` (dense punctuation, abbreviations,
-numbers, a sentence without commas), `nospeech` (noise and music: Soniox's empty transcript), plus `noaudio.mp4`
-and `silence.m4a`. Each has the video, the transcript and expected subtitles for the default, `-u` and `-s`
-layouts, and `dialog`/`punctuation` the expected Premiere transcript. `dialog.capt` and the hand-written
-`marks.capt` have every other output; `BLESS=1 cargo test --test outputs` rewrites those. Review the diff before
-committing regenerated fixtures. `captions-wasm/tests/expected` is what `sonisub render` writes for the cases in
-`captions-wasm/tests/cases`; `BLESS=1 cargo test --test wasm_render` rewrites them.
-
-## Building for other platforms
-
-```sh
-cargo build --release                                   # this machine
-cargo build --release --target x86_64-unknown-linux-gnu # needs the target + linker
-cargo build --release --target aarch64-apple-darwin     # build on a Mac
-```
-
-TLS is rustls, so there is no OpenSSL dependency.
-
-## Releases
-
-`.github/workflows/release.yml` runs when `version.md` changes. The first line of `version.md` (`# 0.1.0`)
-is the version and must match `version` in `Cargo.toml`; the section under it becomes the release notes.
-The workflow runs the tests and builds Windows x64, Linux x64 and macOS arm64, and the browser package
-`captions-wasm-<captions version>.tgz`.
-
-- Push to `main`: a published release `vX.Y.Z` (skipped if that release already exists).
-- Push to any other branch: a draft `vX.Y.Z-<branch>`, rebuilt on every push.
-- From `main`, the crates are also published to crates.io, [`captions`](https://crates.io/crates/captions) first,
-  then [`sonisub`](https://crates.io/crates/sonisub) (needs the `CARGO_REGISTRY_TOKEN` secret); a version already
-  there is skipped. A change to `captions/` needs a new `version` in `captions/Cargo.toml`: the release fails if the
-  published `captions` differs from the repository's.
+Code layout, tests, building and releases: [docs/development.md](docs/development.md).
 
 ## License
 
 MIT, see [LICENSE](LICENSE).
-
-To release: bump `version` in `Cargo.toml`, add a new `# X.Y.Z` section at the top of `version.md`, commit, push.
