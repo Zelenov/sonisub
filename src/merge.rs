@@ -27,12 +27,9 @@ const PHRASE_MS: u64 = 4000;
 
 /// One track's part in a transcript.
 pub(crate) struct Part {
-    pub source: Source,
-    /// "Track 2 (Anna lav)".
-    pub name: String,
+    pub used: Used,
     /// How much later than the file the track starts.
     pub start_ms: u64,
-    pub state: State,
     /// `None`: silent or unreadable, nothing was sent.
     pub transcript: Option<Value>,
 }
@@ -59,7 +56,7 @@ pub(crate) fn merge(parts: Vec<Part>) -> Value {
     let mut single = None;
     let mut id = None;
     for (i, p) in parts.into_iter().enumerate() {
-        record.push(entry(p.source, &p.name, p.state, several));
+        record.push(entry(&p.used, several));
         let Some(mut t) = p.transcript else { continue };
         shift(&mut t, p.start_ms);
         if several {
@@ -104,12 +101,12 @@ pub(crate) fn merge(parts: Vec<Part>) -> Value {
 }
 
 /// One line of [`TRACKS`].
-fn entry(source: Source, name: &str, state: State, several: bool) -> Value {
-    let mut entry = source.json();
+fn entry(used: &Used, several: bool) -> Value {
+    let mut entry = used.source.json();
     if several {
-        entry["name"] = json!(name);
+        entry["name"] = json!(used.name);
     }
-    match state {
+    match used.state {
         State::Silent => entry["silent"] = json!(true),
         State::Unreadable => entry["unreadable"] = json!(true),
         State::Sent(_) | State::Reused => {}
@@ -120,7 +117,7 @@ fn entry(source: Source, name: &str, state: State, several: bool) -> Value {
 /// Notes in a transcript without speech which tracks were listened to; nothing for the default track alone.
 pub(crate) fn record(transcript: &mut Value, tracks: &[Used]) {
     if !tracks.is_empty() {
-        let list: Vec<Value> = tracks.iter().map(|t| entry(t.source, &t.name, t.state, tracks.len() > 1)).collect();
+        let list: Vec<Value> = tracks.iter().map(|t| entry(t, tracks.len() > 1)).collect();
         transcript[TRACKS] = json!(list);
     }
 }
@@ -305,13 +302,20 @@ pub(crate) fn keep_duplicates(transcript: &mut Value) {
     }
 }
 
+/// Between a track's name and the number of a voice, when several are heard on it.
+const VOICE: &str = " - speaker ";
+
 /// Puts the tracks into the header of `doc`, made from `transcript`: every speaker line gets `track:2` (and
-/// `channel:1`), and a name when there are several tracks: the first of `names` for the first track chosen (also a
-/// silent one) and so on, whoever and however many are heard on it, else the track's own.
-pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value, names: &[String]) {
+/// `channel:1`). With several tracks also a name, and the file a line `tracks:1,2,3` of all that were chosen, the
+/// silent ones too, so [`rename_tracks`] can count them later.
+pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value) {
     let record = transcript[TRACKS].as_array().map(Vec::as_slice).unwrap_or_default();
     let several = record.len() > 1;
-    for (i, entry) in record.iter().enumerate() {
+    if several {
+        let all = record.iter().filter_map(Source::from_json).map(Source::key).collect();
+        doc.other.push((HEADER.into(), all));
+    }
+    for entry in record {
         let Some(source) = Source::from_json(entry) else { continue };
         let place = |id: &str| entry["speakers"].as_array()?.iter().position(|s| s.as_str() == Some(id));
         // Only voices that say something: a track with one of them is that person.
@@ -319,9 +323,8 @@ pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value, names: &[String]) {
         for s in &mut doc.speakers {
             if several {
                 let Some(voice) = place(&s.id) else { continue };
-                let given = names.get(i).map(|n| n.trim()).filter(|n| !n.is_empty());
-                let name = given.or(entry["name"].as_str()).unwrap_or("Track");
-                s.name = Some(if voices > 1 { format!("{name} - speaker {}", voice + 1) } else { name.to_string() });
+                let name = entry["name"].as_str().unwrap_or("Track");
+                s.name = Some(if voices > 1 { format!("{name}{VOICE}{}", voice + 1) } else { name.to_string() });
             }
             s.other.push(("track".into(), vec![source.track.to_string()]));
             if let Some(c) = source.channel {
@@ -329,6 +332,31 @@ pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value, names: &[String]) {
             }
         }
     }
+}
+
+/// The header line of a CAPT file made from several tracks.
+const HEADER: &str = "tracks";
+
+/// Whether a CAPT file was made from several tracks.
+pub(crate) fn is_of_several(doc: &Doc) -> bool {
+    doc.other.iter().any(|(k, _)| k == HEADER)
+}
+
+/// Gives the tracks of a file made from several ([`name_tracks`]) the `names` in their order: the first name is the
+/// first track's, silent or not, whoever and however many are heard on it. `false`: the file is of one track.
+pub(crate) fn rename_tracks(doc: &mut Doc, names: &[String]) -> bool {
+    let Some(tracks) = doc.other.iter().find(|(k, _)| k == HEADER).map(|(_, v)| v.clone()) else { return false };
+    for s in &mut doc.speakers {
+        let value = |key: &str| s.other.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.first());
+        let Some(track) = value("track") else { continue };
+        let key = value("channel").map_or(track.clone(), |c| format!("{track}.{c}"));
+        let name = tracks.iter().position(|t| *t == key).and_then(|i| names.get(i)).map(|n| n.trim());
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            let voice = s.name.as_deref().and_then(|n| n.rfind(VOICE).map(|at| &n[at..])).unwrap_or_default();
+            s.name = Some(format!("{name}{voice}"));
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -351,7 +379,7 @@ mod tests {
     fn part(track: usize, transcript: Option<Value>) -> Part {
         let source = Source { track, channel: None };
         let state = if transcript.is_some() { State::Sent(1.0) } else { State::Silent };
-        Part { source, name: format!("Track {track}"), start_ms: 0, state, transcript }
+        Part { used: Used { source, name: format!("Track {track}"), state }, start_ms: 0, transcript }
     }
 
     /// "1:hello 2:yes": the words a reader of the result gets.
@@ -366,7 +394,7 @@ mod tests {
 
     fn names(t: &Value) -> Vec<String> {
         let mut doc = soniox::capt(t);
-        name_tracks(&mut doc, t, &[]);
+        name_tracks(&mut doc, t);
         doc.speakers.iter().map(|s| format!("{} {}", s.id, s.name.as_deref().unwrap_or("-"))).collect()
     }
 
@@ -462,11 +490,12 @@ mod tests {
         assert_eq!(names(&t), ["1 Track 1 - speaker 1", "2 Track 1 - speaker 2", "3 Track 3"]);
         let mut doc = soniox::capt(&t);
         // A stray voice on the first track does not take the second one's name.
-        name_tracks(&mut doc, &t, &["Anna".into(), "Bob".into()]);
+        name_tracks(&mut doc, &t);
+        assert!(rename_tracks(&mut doc, &["Anna".into(), "Bob".into()]));
         let given: Vec<_> = doc.speakers.iter().map(|s| s.name.clone().unwrap()).collect();
         assert_eq!(given, ["Anna - speaker 1", "Anna - speaker 2", "Bob"]);
         let mut doc = soniox::capt(&t);
-        name_tracks(&mut doc, &t, &[]);
+        name_tracks(&mut doc, &t);
         let text = doc.write();
         assert!(text.contains("speaker:3 name:\"Track 3\" track:3"), "{text}");
         assert_eq!(Doc::parse(&text).unwrap().write(), text, "a render keeps the tracks");

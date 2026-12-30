@@ -17,6 +17,7 @@ pub mod job;
 pub mod languages;
 mod merge;
 mod mp4;
+mod partial;
 pub mod premiere;
 pub mod progress;
 pub mod soniox;

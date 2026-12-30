@@ -1,7 +1,6 @@
 //! Everything that happens to one input file: media -> audio -> Soniox -> .srt (and other formats), and cleanup.
 //! Knows nothing about batches, log files or the command line.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +11,7 @@ use serde_json::{Value, json};
 use crate::audio;
 use crate::cancel::{CancelToken, Cancelled};
 use crate::merge::{self, Part};
+use crate::partial::Partial;
 use crate::progress::{Callback, Estimate, Reporter, Stage};
 use crate::soniox::{self, Client, RemoteGuard};
 use crate::srt;
@@ -180,7 +180,7 @@ pub enum Outcome {
     /// Outputs written (`files`; `cues` counts subtitles, 0 with only a Premiere transcript). `cached`: the transcript came
     /// from an existing `.soniox.json`, no API call. `uploaded_s`: seconds of audio sent to Soniox (what is paid for),
     /// of all tracks together. `tracks`: what became of each audio track or channel, when it is not simply the
-    /// file's default track that was sent.
+    /// file's default track that was sent; empty for a saved transcript.
     Written {
         files: Vec<PathBuf>,
         cues: usize,
@@ -226,12 +226,6 @@ pub fn transcript_path(output: &Path) -> PathBuf {
     output.with_extension("soniox.json")
 }
 
-/// Where the finished tracks of a job that failed on a later one wait for the next run:
-/// `clip.soniox.partial.json`.
-fn partial_path(output: &Path) -> PathBuf {
-    output.with_extension("soniox.partial.json")
-}
-
 enum Origin {
     /// Fresh from Soniox, with the seconds of audio sent.
     Api(Value, Option<f64>, Vec<Used>),
@@ -268,7 +262,7 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
 
     let rep = Reporter::new(opts.on_progress.clone());
     let cache = transcript_path(output);
-    let partial = partial_path(output);
+    let mut partial = Partial::read(input, output, opts);
     let source = if is_transcript(input) {
         Origin::Input(read_transcript(input)?)
     } else if cache.is_file() && !opts.force {
@@ -277,12 +271,12 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
         Origin::Cache(saved, cache.clone())
     } else {
         // What the file has is said before a missing key is.
-        let sources = match wanted(input, opts) {
+        let sources = match wanted_or_waiting(input, opts, &partial) {
             Ok(s) => s,
             Err(e) => return Ok(Outcome::NoAudio { reason: e.downcast::<audio::NoAudio>()?.0 }),
         };
         let client = client.ok_or_else(soniox::missing_key)?;
-        match transcribe_with(input, opts, client, &rep, sources, Some(partial.as_path())) {
+        match transcribe_with(input, opts, client, &rep, sources, Some(&mut partial)) {
             Ok(Transcribed { transcript: Some(t), sent_s, tracks }) => Origin::Api(t, sent_s, tracks),
             Ok(Transcribed { transcript: None, tracks, .. }) => {
                 // Digital silence: nothing was sent; the marker still tells later runs (and plans) it's checked.
@@ -308,7 +302,9 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
                 std::fs::write(&cache, serde_json::to_string_pretty(&t)?)
                     .with_context(|| format!("cannot write {}", cache.display()))?;
             }
-            drop_partial(&partial, &tracks);
+            if keep {
+                partial.done(&tracks);
+            }
             (t, keep.then_some(cache), false, secs, tracks)
         }
     };
@@ -333,17 +329,16 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
     if !is_transcript(input) {
         doc.media = input.file_name().map(|n| n.to_string_lossy().into_owned());
     }
+    merge::name_tracks(&mut doc, &transcript);
+    name_speakers(&mut doc, &layout, &opts.outputs.ass);
     if by_track {
-        merge::name_tracks(&mut doc, &transcript, &layout.speaker_names);
-        name_speakers(&mut doc, &srt::Layout::default(), &opts.outputs.ass);
         layout.speaker_names = speaker_names(&doc);
         outputs.ass.names = names_by_id(&doc);
-    } else {
-        merge::name_tracks(&mut doc, &transcript, &[]);
-        name_speakers(&mut doc, &layout, &opts.outputs.ass);
     }
     let words = soniox::words(&transcript);
     let (files, cues) = write_outputs(&targets, &doc.to_words(), &words, &doc, &layout, &outputs, hint, seed)?;
+    // Without a saved transcript the outputs are the first files that have the tracks.
+    partial.done(&tracks);
     rep.mark(Stage::Writing, 1.0);
     Ok(Outcome::Written { files, cues, json, cached, uploaded_s, tracks })
 }
@@ -360,6 +355,19 @@ pub(crate) fn wanted(input: &Path, opts: &Options) -> Result<Option<Wanted>> {
     }
     let sources = tracks::sources(&tracks, &opts.audio_tracks, opts.split_channels)?;
     Ok(Some(Wanted { tracks, sources }))
+}
+
+/// [`wanted`]; without a choice also the default track by name when `partial` has it, so it is not paid for again.
+fn wanted_or_waiting(input: &Path, opts: &Options, partial: &Partial) -> Result<Option<Wanted>> {
+    if let Some(w) = wanted(input, opts)? {
+        return Ok(Some(w));
+    }
+    if partial.is_empty() {
+        return Ok(None);
+    }
+    let tracks = tracks::list(input, opts.audio)?;
+    let sources = tracks::sources(&tracks, &Choice::Default, false)?;
+    Ok(sources.iter().any(|s| partial.get(*s).is_some()).then_some(Wanted { tracks, sources }))
 }
 
 /// Audio tracks chosen, see [`wanted`].
@@ -383,16 +391,15 @@ impl Wanted {
 /// The most that will be sent: [`wanted`], or a track with more channels to split if the default one may turn out
 /// silent, without what an earlier run of the same job has already paid for.
 pub(crate) fn still_to_pay(input: &Path, output: &Path, opts: &Options) -> Result<Option<Wanted>> {
-    let Some(mut w) = wanted(input, opts)? else { return Ok(None) };
+    let partial = Partial::read(input, output, opts);
+    let Some(mut w) = wanted_or_waiting(input, opts, &partial)? else { return Ok(None) };
     if opts.audio_tracks == Choice::Default {
         for t in &w.tracks {
             let instead = tracks::sources(&w.tracks, &Choice::Numbers(vec![t.number]), opts.split_channels);
             w.sources = instead.ok().filter(|s| s.len() > w.sources.len()).unwrap_or(w.sources);
         }
     }
-    let path = partial_path(output);
-    let done = Partial::read(Some(&path), input, opts);
-    w.sources.retain(|s| done.get(*s).is_none());
+    w.sources.retain(|s| partial.get(*s).is_none());
     Ok(Some(w))
 }
 
@@ -420,7 +427,8 @@ pub(crate) fn check_saved_tracks(input: &Path, saved: &Value, opts: &Options) ->
 /// without a saved transcript do not say what they are of.
 pub(crate) fn check_existing_tracks(input: &Path, output: &Path, opts: &Options) -> Result<()> {
     let cache = transcript_path(output);
-    if opts.audio_tracks == Choice::Default || is_transcript(input) || !cache.is_file() {
+    let chosen = opts.audio_tracks != Choice::Default || opts.split_channels;
+    if !chosen || is_transcript(input) || !cache.is_file() {
         return Ok(());
     }
     check_saved_tracks(input, &read_transcript(&cache)?, opts).with_context(|| format!("{}", cache.display()))
@@ -437,9 +445,11 @@ pub fn speaker_names(doc: &captions::capt::Doc) -> Vec<String> {
     doc.speaker_names()
 }
 
-/// The names the user gave (`--speaker-names`, ASS names) into a CAPT file's header.
+/// The names the user gave (`--speaker-names`, ASS names) into a CAPT file's header. In a file made from several
+/// audio tracks the first name is the first track's, whoever is heard on it; else the first speaker's.
 pub fn name_speakers(doc: &mut captions::capt::Doc, layout: &srt::Layout, ass: &ass::Options) {
-    doc.name_speakers(&layout.speaker_names, &ass.names);
+    let by_track = merge::rename_tracks(doc, &layout.speaker_names);
+    doc.name_speakers(if by_track { &[] } else { &layout.speaker_names }, &ass.names);
 }
 
 /// Writes every format of `targets`: subtitles from `cue_words`, the Premiere transcript from
@@ -539,6 +549,9 @@ pub fn render_capt(
         layout.speaker_names = speaker_names(&doc);
     } else {
         name_speakers(&mut doc, &layout, &outputs.ass);
+        if merge::is_of_several(&doc) {
+            layout.speaker_names = speaker_names(&doc);
+        }
     }
     outputs.ass.names = names_by_id(&doc);
     let seed = doc.id.clone().unwrap_or_else(|| name.to_string());
@@ -585,7 +598,7 @@ fn transcribe_with(
     client: &Client,
     rep: &Reporter,
     wanted: Option<Wanted>,
-    partial: Option<&Path>,
+    partial: Option<&mut Partial>,
 ) -> Result<Transcribed> {
     // The temp dir (and the audio inside) is removed when it goes out of scope, whatever happens.
     let mut tmp = match &opts.temp_dir {
@@ -633,7 +646,7 @@ impl Fallback {
         opts: &Options,
         client: &Client,
         rep: &Reporter,
-        partial: Option<&Path>,
+        partial: Option<&mut Partial>,
     ) -> Result<Transcribed> {
         let mut done = send_tracks(input, opts, client, rep, &self.wanted, self.audio, partial)?;
         done.tracks.insert(0, self.silent);
@@ -676,7 +689,7 @@ fn transcribe_tracks(
     rep: &Reporter,
     w: &Wanted,
     tmp: &Path,
-    partial: Option<&Path>,
+    partial: Option<&mut Partial>,
 ) -> Result<Transcribed> {
     let pb = extract_bar(opts);
     let audio = rep
@@ -705,10 +718,10 @@ fn send_tracks(
     rep: &Reporter,
     w: &Wanted,
     audio: Vec<Result<audio::SourceAudio>>,
-    partial: Option<&Path>,
+    mut partial: Option<&mut Partial>,
 ) -> Result<Transcribed> {
-    let mut done = Partial::read(partial, input, opts);
-    let to_send = |s: &Source, a: &audio::SourceAudio| !a.level.is_silent() && done.get(*s).is_none();
+    let waiting = |s: Source| partial.as_ref().and_then(|p| p.get(s));
+    let to_send = |s: &Source, a: &audio::SourceAudio| !a.level.is_silent() && waiting(*s).is_none();
     let total = w.sources.iter().zip(&audio).filter(|(s, a)| a.as_ref().is_ok_and(|a| to_send(s, a))).count();
     // Before anything is paid for: a track asked for by number that cannot be read.
     for (s, a) in w.sources.iter().zip(&audio) {
@@ -726,7 +739,6 @@ fn send_tracks(
     }
 
     let mut sent = 0;
-    let mut used = Vec::new();
     let mut parts = Vec::new();
     for (source, audio) in w.sources.iter().zip(audio) {
         let name = source.name(&w.tracks);
@@ -742,34 +754,34 @@ fn send_tracks(
             Ok(a) if a.level.is_silent() => State::Silent,
             Ok(a) => {
                 say_kept(opts, &a.audio.path);
-                match done.get(*source) {
+                match partial.as_ref().and_then(|p| p.get(*source)).cloned() {
                     Some(t) => {
-                        transcript = Some(t.clone());
+                        transcript = Some(t);
                         State::Reused
                     }
                     None => {
                         sent += 1;
                         rep.track(sent, total);
-                        let t = send(&a.audio, opts, client, rep).with_context(|| match done.saved {
-                            true => format!("{name} (the tracks finished before it are kept for the next run)"),
-                            false => name.clone(),
+                        let t = send(&a.audio, opts, client, rep).with_context(|| {
+                            if partial.as_ref().is_none_or(|p| p.is_empty()) {
+                                return name.clone();
+                            }
+                            format!("{name} (the tracks finished before it are kept for the next run)")
                         })?;
-                        done.add(*source, &t, total > 1);
+                        // The last one of a file alone has nothing to wait for.
+                        if let Some(p) = partial.as_mut().filter(|p| total > 1 || !p.is_empty()) {
+                            p.add(*source, &t);
+                        }
                         transcript = Some(t);
                         State::Sent(a.audio.duration_s)
                     }
                 }
             }
         };
-        parts.push(Part {
-            source: *source,
-            name: name.clone(),
-            start_ms: (start_s * 1000.0).round() as u64,
-            state,
-            transcript,
-        });
-        used.push(Used { source: *source, name, state });
+        let used = Used { source: *source, name, state };
+        parts.push(Part { used, start_ms: (start_s * 1000.0).round() as u64, transcript });
     }
+    let used: Vec<Used> = parts.iter().map(|p| p.used.clone()).collect();
     let seconds: Vec<f64> =
         used.iter().filter_map(|u| if let State::Sent(s) = u.state { Some(s) } else { None }).collect();
     Ok(Transcribed {
@@ -779,73 +791,7 @@ fn send_tracks(
     })
 }
 
-/// The tracks an earlier run of the same job finished before it failed.
-struct Partial<'a> {
-    path: Option<&'a Path>,
-    /// The file and the settings the transcripts are of; others are not used.
-    job: Value,
-    tracks: serde_json::Map<String, Value>,
-    /// The finished tracks are on disk.
-    saved: bool,
-}
-
-impl<'a> Partial<'a> {
-    fn read(path: Option<&'a Path>, input: &Path, opts: &Options) -> Self {
-        let meta = std::fs::metadata(input).ok();
-        let modified = meta.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
-        let mut job = config(opts, "");
-        job["client_reference_id"] = Value::Null;
-        job["file_size"] = json!(meta.map(|m| m.len()));
-        job["file_modified_ms"] = json!(modified.map(|d| d.as_millis() as u64));
-        let saved = path
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .filter(|v| v["job"] == job);
-        let tracks = saved.and_then(|v| v["tracks"].as_object().cloned()).unwrap_or_default();
-        let saved = !tracks.is_empty();
-        Self { path, job, tracks, saved }
-    }
-
-    fn get(&self, source: Source) -> Option<&Value> {
-        self.tracks.get(&source.key())
-    }
-
-    /// Remembers a finished track, on disk when `more` are to come or others already wait there.
-    fn add(&mut self, source: Source, transcript: &Value, more: bool) {
-        let more = more || self.saved;
-        self.tracks.insert(source.key(), transcript.clone());
-        let Some(path) = self.path.filter(|_| more) else { return };
-        let text = json!({"job": self.job, "tracks": self.tracks}).to_string();
-        // Whole or not at all: half a file would lose the tracks it had before.
-        let write = || -> Result<()> {
-            let mut tmp = tempfile::NamedTempFile::new_in(
-                path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")),
-            )?;
-            tmp.write_all(text.as_bytes())?;
-            tmp.persist(path)?;
-            Ok(())
-        };
-        match write() {
-            Ok(()) => self.saved = true,
-            Err(e) => log::warn!("cannot write {}: {e}", path.display()),
-        }
-    }
-}
-
-/// Removes the finished tracks of a failed run once a transcript has them all. Tracks that are paid for and in no
-/// transcript yet stay.
-fn drop_partial(path: &Path, used: &[Used]) {
-    let Some(saved) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
-        return;
-    };
-    let transcribed =
-        |key: &str| used.iter().any(|u| u.source.key() == key && matches!(u.state, State::Sent(_) | State::Reused));
-    if saved["tracks"].as_object().is_none_or(|t| t.keys().all(|k| transcribed(k))) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-fn config(opts: &Options, file_id: &str) -> Value {
+pub(crate) fn config(opts: &Options, file_id: &str) -> Value {
     soniox::transcription_config(
         &opts.model,
         file_id,

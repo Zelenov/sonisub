@@ -129,8 +129,8 @@ the speakers named by track ("Track 1 (Anna lav)"; with two voices on it, "Track
 - Speech that two microphones heard is kept once, from the track where it was recognised with more confidence;
   `--keep-duplicates` keeps both. Words the second microphone misheard are not the same words, so they stay.
 - `--split-channels` treats the channels of a stereo track like tracks: for two microphones recorded left and right.
-- A CAPT file keeps where each speaker came from (`speaker:2 name:"Track 2 (Bob lav)" track:2`), also through
-  `sonisub render`.
+- A CAPT file keeps the tracks (`tracks:1,2`) and where each speaker came from (`speaker:2 name:"Track 2 (Bob lav)" track:2`),
+  also through `sonisub render`, where `--speaker-names` names the tracks too.
 - sonisub reads the names of tracks from MP4 and MOV files itself; for other files it needs `ffmpeg`.
 - A saved `clip.soniox.json` of other tracks than you ask for is not used: `--force` transcribes again.
 

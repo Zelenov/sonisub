@@ -80,7 +80,7 @@ pub fn list(input: &Path, backend: Backend) -> Result<Vec<Track>> {
             Ok(mut tracks) => {
                 // An MP4's header is read in full. What the built-in decoder does not tell about other files
                 // (names, lengths, starts, tracks of an unknown codec) ffprobe does, if there is one.
-                if mp4.is_some() && tracks.iter().all(|t| t.channels.is_some()) {
+                if mp4.is_some() && tracks.iter().all(|t| t.channels.is_some() && t.duration_s.is_some()) {
                     return Ok(tracks);
                 }
                 let Ok(more) = probe() else { return Ok(tracks) };
@@ -90,6 +90,10 @@ pub fn list(input: &Path, backend: Backend) -> Result<Vec<Track>> {
                 }
                 for (t, m) in tracks.iter_mut().zip(more) {
                     t.channels = t.channels.or(m.channels);
+                    t.duration_s = t.duration_s.or(m.duration_s);
+                    if t.codec == "?" {
+                        t.codec = m.codec;
+                    }
                     if mp4.is_none() {
                         (t.title, t.start_s) = (m.title, m.start_s);
                         t.duration_s = m.duration_s.or(t.duration_s);
@@ -120,7 +124,12 @@ fn native_tracks(input: &Path, mp4: Option<&[mp4::AudioTrack]>) -> Result<Vec<Tr
             out.codec = d.codec.info.short_name.to_string();
         }
         out.channels = params.channels.as_ref().map(|c| c.count()).filter(|c| *c > 0);
-        out.duration_s = t.num_frames.zip(params.sample_rate).map(|(n, r)| n as f64 / f64::from(r)).or(out.duration_s);
+        out.duration_s = t
+            .num_frames
+            .filter(|n| *n > 0)
+            .zip(params.sample_rate)
+            .map(|(n, r)| n as f64 / f64::from(r))
+            .or(out.duration_s);
     };
     // An MP4's header lists every audio track, so the numbers are ffmpeg's also when one has a codec
     // the built-in decoder does not know.
@@ -320,12 +329,15 @@ pub(crate) fn sources(tracks: &[Track], choice: &Choice, split_channels: bool) -
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Used {
+    /// The track or channel.
     pub source: Source,
     /// "Track 2 (Anna lav)".
     pub name: String,
+    /// Whether it was sent.
     pub state: State,
 }
 
+/// Whether a [`Source`] was sent to Soniox, and if not, why.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum State {

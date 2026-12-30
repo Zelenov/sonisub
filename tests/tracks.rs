@@ -219,13 +219,16 @@ fn one_chosen_track_gives_only_that_track() {
 
 #[test]
 fn a_silent_default_track_gives_way_to_the_loudest_one() {
-    // The built-in decoder notices the silence; `--audio ffmpeg` does not measure the default track.
-    let d = Dir::new();
+    for backend in backends() {
+        let d = Dir::new();
+        let mock = soniox(vec![Some(anna())]);
+        let opts = Options { audio: backend, ..d.options(Choice::Default) };
+        let out = d.run("silent-default.mp4", &opts, &mock).unwrap();
+        assert_eq!(used(&out), [("Track 1".to_string(), "silent"), sent("Track 3")], "{backend:?}");
+        assert_eq!((jobs(&mock), out.uploads()), (1, 1));
+        assert!(d.read("clip.srt").contains("Hello Bob."));
+    }
     let mock = soniox(vec![Some(anna())]);
-    let out = d.run("silent-default.mp4", &d.options(Choice::Default), &mock).unwrap();
-    assert_eq!(used(&out), [("Track 1".to_string(), "silent"), sent("Track 3")]);
-    assert_eq!((jobs(&mock), out.uploads()), (1, 1));
-    assert!(d.read("clip.srt").contains("Hello Bob."));
     // Also when channels are split.
     let d = Dir::new();
     let mock2 = soniox(vec![Some(anna())]);
@@ -240,7 +243,7 @@ fn a_silent_default_track_gives_way_to_the_loudest_one() {
     let d = Dir::new();
     let out = d.run("silent-default.mp4", &d.options(Choice::Numbers(vec![1])), &mock).unwrap();
     assert!(matches!(out, Outcome::NoSpeech { uploaded_s: None, .. }), "{out:?}");
-    assert_eq!(jobs(&mock), 1);
+    assert_eq!(jobs(&mock), 0);
 }
 
 #[test]
@@ -471,9 +474,84 @@ fn a_paid_track_waits_until_a_transcript_has_it() {
     // The missing one alone: the finished one is not in this transcript, so it stays.
     d.run("two-tracks.mp4", &d.options(Choice::Numbers(vec![2])), &soniox(vec![Some(bob())])).unwrap();
     assert!(d.path("clip.soniox.partial.json").exists());
-    let mock = soniox(vec![]);
+    // --force transcribes again what a transcript has (track 2), not what has only been paid for (track 1).
+    let mock = soniox(vec![Some(bob())]);
     let out = d.run("two-tracks.mp4", &Options { force: true, ..all }, &mock).unwrap();
-    assert_eq!((jobs(&mock), out.uploads(), out.uploaded_s()), (0, 0, None));
+    assert_eq!(used(&out), [("Track 1 (Anna lav)".to_string(), "reused"), sent("Track 2 (Bob lav)")]);
+    assert_eq!((jobs(&mock), out.uploads()), (1, 1));
     assert!(d.read("clip.srt").contains("Hello Bob.") && d.read("clip.srt").contains("Hi Anna."));
     assert!(!d.path("clip.soniox.partial.json").exists());
+}
+
+#[test]
+fn a_plain_run_uses_the_default_track_that_is_paid_for() {
+    let d = Dir::new();
+    d.run("two-tracks.mp4", &d.options(Choice::All), &soniox(vec![Some(anna()), None])).unwrap_err();
+    let mock = soniox(vec![]);
+    let out = d.run("two-tracks.mp4", &d.options(Choice::Default), &mock).unwrap();
+    assert_eq!((jobs(&mock), out.uploads()), (0, 0));
+    assert!(d.read("clip.srt").contains("Hello Bob."));
+    assert!(!d.path("clip.soniox.partial.json").exists());
+}
+
+#[test]
+fn paid_tracks_of_other_settings_wait_side_by_side() {
+    let d = Dir::new();
+    let en = d.options(Choice::All);
+    let de = Options { languages: vec!["de".into()], ..en.clone() };
+    for opts in [&en, &de] {
+        d.run("two-tracks.mp4", opts, &soniox(vec![Some(anna()), None])).unwrap_err();
+    }
+    let mock = soniox(vec![Some(bob())]);
+    let out = d.run("two-tracks.mp4", &en, &mock).unwrap();
+    assert_eq!((jobs(&mock), out.uploads()), (1, 1));
+    assert!(d.path("clip.soniox.partial.json").exists(), "the other one is in no transcript yet");
+}
+
+#[test]
+fn paid_tracks_are_kept_when_nothing_could_be_written() {
+    let d = Dir::new();
+    let opts = Options { keep_json: false, force: true, ..d.options(Choice::All) };
+    std::fs::create_dir(d.path("clip.srt")).unwrap();
+    d.run("two-tracks.mp4", &opts, &soniox(vec![Some(anna()), Some(bob())])).unwrap_err();
+    std::fs::remove_dir(d.path("clip.srt")).unwrap();
+    let mock = soniox(vec![]);
+    d.run("two-tracks.mp4", &opts, &mock).unwrap();
+    assert_eq!(jobs(&mock), 0);
+    assert!(!d.path("clip.soniox.partial.json").exists() && !d.path("clip.soniox.json").exists());
+}
+
+#[test]
+fn split_channels_over_existing_subtitles_is_not_done_already() {
+    let d = Dir::new();
+    d.run("dual-mono.m4a", &d.options(Choice::Default), &soniox(vec![Some(anna())])).unwrap();
+    let split = Options { split_channels: true, ..d.options(Choice::Default) };
+    let err = format!("{:#}", d.run("dual-mono.m4a", &split, &soniox(vec![])).unwrap_err());
+    assert!(err.contains("--force"), "{err}");
+}
+
+#[test]
+fn names_go_to_the_tracks_when_a_capt_file_is_rendered_too() {
+    // Track 1 is silent, two voices are on track 2, one on track 3.
+    let mut two = anna();
+    two["tokens"][1]["speaker"] = json!("2");
+    let d = Dir::new();
+    let mut opts = d.options(Choice::All);
+    opts.layout.speaker_labels = true;
+    opts.layout.speaker_names = ["Cam", "Anna", "Bob"].map(String::from).to_vec();
+    d.run("silent-default.mp4", &opts, &soniox(vec![Some(two.clone()), Some(bob())])).unwrap();
+    let direct = d.read("clip.srt");
+    for name in ["Anna - speaker 1: Hello", "Anna - speaker 2: Bob.", "Bob: Hi"] {
+        assert!(direct.contains(name), "{name} missing in {direct}");
+    }
+
+    let d2 = Dir::new();
+    let unnamed = d2.options(Choice::All);
+    d2.run("silent-default.mp4", &unnamed, &soniox(vec![Some(two), Some(bob())])).unwrap();
+    let capt = d2.read("clip.capt");
+    assert!(capt.contains("\ntracks:1,2,3\n"), "{capt}");
+    let targets = [(Format::Srt, d2.path("r.srt")), (Format::Capt, d2.path("r.capt"))];
+    job::render_capt(&capt, "clip.capt", &targets, &opts.layout, &opts.outputs, None).unwrap();
+    assert_eq!(d2.read("r.srt"), direct);
+    assert!(d2.read("r.capt").contains("\ntracks:1,2,3\n"));
 }

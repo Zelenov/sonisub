@@ -30,4 +30,4 @@ trap 'rm -rf "$W"' EXIT
   -disposition:a:0 default -disposition:a:1 0 silent-stereo-default.mp4
 "${F[@]}" -f lavfi -i "aevalsrc=if(lt(t\,1)\,0.3*sin(2*PI*440*t)\,0)|if(gt(t\,2)\,0.3*sin(2*PI*880*t)\,0):s=48000:d=3" \
   -c:a aac -b:a 64k -ac 2 -map_metadata -1 -fflags +bitexact -flags:a +bitexact dual-mono.m4a
-ls -l two-tracks.mp4 two-tracks.mkv silent-default.mp4 dual-mono.m4a
+ls -l two-tracks.mp4 two-tracks.mkv silent-default.mp4 silent-stereo-default.mp4 dual-mono.m4a

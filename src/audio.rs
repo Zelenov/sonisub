@@ -37,18 +37,14 @@ pub enum Backend {
 pub struct Extracted {
     pub path: PathBuf,
     pub duration_s: f64,
-    /// Peak level 0..1, when known (built-in decoder only).
+    /// Peak level 0..1, when it could be measured.
     pub peak: Option<f32>,
 }
 
 impl Extracted {
     /// Digital silence, as far as it was measured.
-    fn quiet(peak: f32) -> bool {
-        peak < SILENCE_PEAK
-    }
-
     pub(crate) fn is_silent(&self) -> bool {
-        self.peak.is_some_and(Self::quiet)
+        self.peak.is_some_and(|p| p < SILENCE_PEAK)
     }
 }
 
@@ -84,7 +80,7 @@ impl Level {
 
     /// Digital silence: such a track is not sent to Soniox.
     pub fn is_silent(self) -> bool {
-        Extracted::quiet(self.peak)
+        self.peak < SILENCE_PEAK
     }
 
     /// The mean loudness in dBFS (0 is the loudest there is, speech is about -30 to -15).
@@ -119,7 +115,8 @@ pub fn probe(input: &Path) -> Result<Probe> {
     let format = open(input)?;
     let Some(track) = format.default_track(TrackType::Audio) else { return Ok(Probe::NoAudio) };
     let rate = track.codec_params.as_ref().and_then(|p| p.audio()).and_then(|a| a.sample_rate);
-    Ok(Probe::Audio(track.num_frames.zip(rate).map(|(n, r)| n as f64 / r as f64)))
+    // A fragmented MP4 says 0: not known.
+    Ok(Probe::Audio(track.num_frames.filter(|n| *n > 0).zip(rate).map(|(n, r)| n as f64 / r as f64)))
 }
 
 /// Extracts the audio of `input` into `out`. Stops with [`Cancelled`] soon after `cancel` is set.
@@ -441,9 +438,7 @@ fn ffmpeg_source(
     let scratch = tempfile::Builder::new().prefix("sonisub-").tempdir().context("cannot create temp dir")?;
     let path = flac_path(dir.unwrap_or(scratch.path()), source);
     run_ffmpeg(exe, input, &path, Some(source), pb, cancel)?;
-    let format = open(&path)?;
-    let id = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("audio track has no samples".into()))?.id;
-    let sound = decode(format, &[(id, None)], false, &ProgressBar::hidden(), cancel)?.pop().expect("one target")?;
+    let sound = measure_flac(&path, cancel)?;
     Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level(), start_s: 0.0 })
 }
 
@@ -466,7 +461,21 @@ fn write_flac(samples: &[i16], out: &Path) -> Result<()> {
 }
 
 fn with_ffmpeg(exe: &Path, input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> Result<Extracted> {
-    run_ffmpeg(exe, input, out, None, pb, cancel)
+    let mut done = run_ffmpeg(exe, input, out, None, pb, cancel)?;
+    // Silence is not sent whoever decoded it.
+    match measure_flac(out, cancel) {
+        Ok(sound) => done.peak = Some(sound.level().peak),
+        Err(e) if e.is::<Cancelled>() => return Err(e),
+        Err(e) => log::info!("cannot measure {} ({e:#})", out.display()),
+    }
+    Ok(done)
+}
+
+/// The level and length of a FLAC file ffmpeg wrote.
+fn measure_flac(path: &Path, cancel: &CancelToken) -> Result<Sound> {
+    let format = open(path)?;
+    let id = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("audio track has no samples".into()))?.id;
+    decode(format, &[(id, None)], false, &ProgressBar::hidden(), cancel)?.pop().expect("one target")
 }
 
 /// `source`: this track or channel; `None` leaves the choice to ffmpeg.
