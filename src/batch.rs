@@ -132,40 +132,65 @@ pub enum Action {
     /// No audio track: nothing to do.
     NoAudio,
     /// Will be sent to Soniox; `audio_s` from the header when it could be read.
+    /// With several audio tracks it is their length together: each is sent on its own.
     Transcribe { audio_s: Option<f64> },
+    /// Cannot be done as asked: the file does not have the audio track, or its saved transcript is of another
+    /// one. The run reports it as an error.
+    Impossible { reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct Planned {
     pub item: Item,
     pub action: Action,
+    /// How many transcriptions it needs: one per audio track or channel, 0 when nothing is sent.
+    pub uploads: usize,
 }
 
 pub fn plan(items: &[Item], opts: &Options) -> Vec<Planned> {
-    items.iter().map(|item| Planned { item: item.clone(), action: action(item, opts) }).collect()
+    let planned = |item: &Item| {
+        let (action, uploads) = action(item, opts);
+        Planned { item: item.clone(), action, uploads }
+    };
+    items.iter().map(planned).collect()
 }
 
-fn action(item: &Item, opts: &Options) -> Action {
+fn action(item: &Item, opts: &Options) -> (Action, usize) {
+    if let Some(action) = free_action(item, opts) {
+        return (action, 0);
+    }
+    match job::wanted(&item.input, opts) {
+        Ok(Some(w)) => return (Action::Transcribe { audio_s: w.audio_s() }, w.sources.len()),
+        Err(e) if e.is::<audio::NoAudio>() => return (Action::NoAudio, 0),
+        Err(e) => return (Action::Impossible { reason: format!("{e:#}") }, 0),
+        Ok(None) => {}
+    }
+    match audio::probe(&item.input) {
+        Ok(audio::Probe::NoAudio) => (Action::NoAudio, 0),
+        Ok(audio::Probe::Audio(audio_s)) => (Action::Transcribe { audio_s }, 1),
+        // Unreadable header: let the real run decide (ffmpeg may still handle it).
+        Err(_) => (Action::Transcribe { audio_s: None }, 1),
+    }
+}
+
+/// What needs no Soniox; `None`: the file is transcribed.
+fn free_action(item: &Item, opts: &Options) -> Option<Action> {
     if job::missing_outputs(&item.output, &opts.formats, opts.force).is_empty() {
-        return Action::Skip;
+        return Some(Action::Skip);
     }
     if job::is_transcript(&item.input) {
-        return Action::FromTranscript;
+        return Some(Action::FromTranscript);
     }
     let cache = job::transcript_path(&item.output);
     if cache.is_file() && !opts.force {
-        let speech = std::fs::read_to_string(&cache)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .is_some_and(|v| srt::has_speech(&v));
-        return Action::Cached { speech };
+        let saved: Option<serde_json::Value> =
+            std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if let Some(Err(e)) = saved.as_ref().map(|v| job::check_saved_tracks(&item.input, v, opts)) {
+            return Some(Action::Impossible { reason: format!("{e:#}") });
+        }
+        return Some(Action::Cached { speech: saved.is_some_and(|v| srt::has_speech(&v)) });
     }
-    match audio::probe(&item.input) {
-        Ok(audio::Probe::NoAudio) => Action::NoAudio,
-        Ok(audio::Probe::Audio(audio_s)) => Action::Transcribe { audio_s },
-        // Unreadable header: let the real run decide (ffmpeg may still handle it).
-        Err(_) => Action::Transcribe { audio_s: None },
-    }
+    None
 }
 
 /// Counts and audio length per kind of action.
@@ -181,18 +206,24 @@ pub struct Totals {
     pub audio_s: f64,
     /// Files to send whose length is unknown.
     pub unknown_length: usize,
+    /// Transcriptions to pay for: more than `transcribe` when files have several audio tracks to send.
+    pub uploads: usize,
+    /// Files that cannot be done as asked.
+    pub impossible: usize,
 }
 
 impl Totals {
     pub fn of(plan: &[Planned]) -> Self {
         let mut t = Self::default();
         for p in plan {
+            t.uploads += p.uploads;
             match p.action {
                 Action::Skip => t.skip += 1,
                 Action::FromTranscript => t.from_transcript += 1,
                 Action::Cached { speech: true } => t.cached += 1,
                 Action::Cached { speech: false } => t.cached_silent += 1,
                 Action::NoAudio => t.no_audio += 1,
+                Action::Impossible { .. } => t.impossible += 1,
                 Action::Transcribe { audio_s } => {
                     t.transcribe += 1;
                     match audio_s {

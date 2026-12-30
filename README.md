@@ -74,6 +74,9 @@ sonisub clip.MP4 -u                       # no length limit: one cue per sentenc
 sonisub clip.MP4 -s                       # "Speaker 1: ..." when the speaker changes
 sonisub clip.MP4 --speakers-every         # "Speaker 1: ..." on every subtitle
 sonisub clip.MP4 --speaker-names Eugene,Sasha
+sonisub tracks clip.MP4                   # the audio tracks: number, language, loudness, name
+sonisub clip.MP4 --audio-track 2          # transcribe the second audio track
+sonisub clip.MP4 --audio-track all -s     # every track, a speaker each: "Track 2 (Anna lav): ..."
 sonisub clip.soniox.json -f --max-line 32 # re-cut subtitles from a saved transcript, no API call
 sonisub purge                             # list leftovers in the Soniox account (--yes deletes)
 sonisub usage                             # what Soniox cost: last 30 days, today, price per hour
@@ -103,6 +106,31 @@ Soniox gives no percentage, so transcribing shows `~60% (est.)` below 95% until 
 Ctrl+C the summary says what finished, what did not, and what was removed (the temp audio and the Soniox uploads).
 
 `-q` / `--quiet`, or output that is not a terminal (a pipe, CI), draws no bars: only the result lines and the summary.
+
+## Several audio tracks
+
+Without options sonisub takes the file's default audio track; if that one is silent, the loudest of the others, and
+says so. `sonisub tracks clip.MP4` lists what there is:
+
+```
+clip.MP4
+  1  aac  2 ch  eng  12:04  -21 dB  Anna lav (default)
+  2  aac  1 ch  eng  12:04  -23 dB  Bob lav
+  3  aac  2 ch  -    12:04  silent
+```
+
+`--audio-track 2` transcribes that track, `--audio-track 1,2` or `--audio-track all` several into one transcript. The
+speakers are then named by track ("Track 1 (Anna lav)"; with two voices on it, "Track 1 (Anna lav) - speaker 2") and
+`--speaker-names` replaces the names. Each track is sent and paid for on its own, so the plan with the cost comes
+first; silent tracks are not sent. If one track fails, the finished ones wait in `clip.soniox.partial.json` for the
+next run.
+
+- Speech that two microphones heard is kept once, from the track where it was recognised with more confidence;
+  `--keep-duplicates` keeps both. Words the second microphone misheard are not the same words, so they stay.
+- `--split-channels` treats the channels of a stereo track like tracks: for two microphones recorded left and right.
+- A CAPT file keeps where each speaker came from (`speaker:2 name:"Track 2 (Bob lav)" track:2`), also through
+  `sonisub render`.
+- A saved `clip.soniox.json` of other tracks than you ask for is not used: `--force` transcribes again.
 
 ## Premiere Pro transcript
 

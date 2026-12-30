@@ -1,3 +1,16 @@
+# NEXT
+## Added
+- Files with several audio tracks (#44). `sonisub tracks clip.mp4` lists them (codec, channels, language, length, loudness, name). `--audio-track 2` picks one; `--audio-track all` or `1,2` makes one transcript of several, the speakers named by track ("Track 2 (Anna lav)"). The plan shows what all tracks cost together, silent ones are not sent, and a track already paid for is not sent again when a later one fails.
+- Speech that two microphones heard is kept once, from the surer one (`--keep-duplicates` keeps both).
+- `--split-channels` transcribes the channels of a stereo track on their own.
+- CAPT files say which track a speaker came from (`track:2`, `channel:1`).
+- Library: `job::Options::{audio_tracks, split_channels, keep_duplicates}`, the module `tracks` (`list`, `measure`, `Choice`), `Outcome::uploads()`, `Progress::track`.
+
+## Changed
+- A file whose default audio track is silent is no longer "no speech" when another track has sound: the loudest one is transcribed, and the result line says so.
+- The decoder's "skipped 4 bytes of junk" warning is no longer printed.
+- Library, for callers: `Options` has three new fields (nothing to do with `..Options::default()`); `Outcome::Written` and `Outcome::NoSpeech` have a new field `tracks` (a pattern needs `..`); `batch::Action` has a new variant `Impossible`, `Planned` a field `uploads`, `Totals` the fields `uploads` and `impossible`. While several tracks are transcribed, `Progress::stage` goes from downloading back to uploading for each; `overall` still only goes up.
+
 # 0.10.0
 ## Added
 - Library: `job::render_capt` makes the formats of a CAPT file's text without Soniox, exactly as `sonisub render clip.capt` does (the file's speaker names, languages and cut points; the caller's speaker names win; a broken file is an error that lists its lines). `sonisub render` calls it, so the command line and the library cannot differ. frename uses it to make subtitles from a saved `clip.capt`.

@@ -5,18 +5,21 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use indicatif::ProgressBar;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use serde_json::Value;
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
 use crate::cancel::{CancelToken, Cancelled};
+use crate::mp4;
+use crate::tracks::{Source, Track};
 
 pub const RATE: u32 = 16_000;
 
@@ -56,6 +59,30 @@ impl std::error::Error for NoAudio {}
 /// Peak below this (about -60 dBFS) is treated as digital silence.
 pub const SILENCE_PEAK: f32 = 0.001;
 
+/// How loud a track is, over its whole length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Level {
+    /// Highest sample, 0..1.
+    pub peak: f32,
+    /// Mean loudness (RMS), 0..1.
+    pub rms: f32,
+}
+
+impl Level {
+    /// No sound at all.
+    pub const SILENT: Self = Self { peak: 0.0, rms: 0.0 };
+
+    /// Digital silence: such a track is not sent to Soniox.
+    pub fn is_silent(self) -> bool {
+        self.peak < SILENCE_PEAK
+    }
+
+    /// The mean loudness in dBFS (0 is the loudest there is, speech is about -30 to -15).
+    pub fn db(self) -> f32 {
+        20.0 * self.rms.max(1e-6).log10()
+    }
+}
+
 /// What a file's header says about its audio.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Probe {
@@ -64,17 +91,22 @@ pub enum Probe {
     Audio(Option<f64>),
 }
 
-/// Reads only the container header: is there an audio track, and how long is it. No decoding.
-pub fn probe(input: &Path) -> Result<Probe> {
+/// The container, its header read.
+fn open(input: &Path) -> Result<Box<dyn FormatReader>> {
     let file = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = input.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let format = symphonia::default::get_probe()
+    symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .context("unsupported container")?;
+        .context("unsupported container")
+}
+
+/// Reads only the container header: is there an audio track, and how long is it. No decoding.
+pub fn probe(input: &Path) -> Result<Probe> {
+    let format = open(input)?;
     let Some(track) = format.default_track(TrackType::Audio) else { return Ok(Probe::NoAudio) };
     let rate = track.codec_params.as_ref().and_then(|p| p.audio()).and_then(|a| a.sample_rate);
     Ok(Probe::Audio(track.num_frames.zip(rate).map(|(n, r)| n as f64 / r as f64)))
@@ -111,39 +143,117 @@ pub fn extract(
 }
 
 fn native(input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> Result<Extracted> {
-    let file = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = input.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .context("unsupported container")?;
-    let track = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("no audio track".into()))?;
-    let track_id = track.id;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| anyhow!("audio track has no codec parameters"))?
-        .clone();
-    // Track length in frames, for the progress bar (time base is 1/sample_rate for audio tracks).
-    let total = track.num_frames.filter(|_| params.sample_rate.is_some());
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        .context("unsupported audio codec")?;
+    let format = open(input)?;
+    let id = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("no audio track".into()))?.id;
+    let sound = decode(format, &[(id, None)], true, pb, cancel)?.pop().expect("one target")?;
+    pb.set_message("encoding FLAC");
+    write_flac(&sound.samples, out)?;
+    Ok(sound.extracted(out))
+}
 
+/// One decoded track or channel, 16 kHz mono.
+#[derive(Default)]
+struct Sound {
+    /// Empty when only the level was wanted.
+    samples: Vec<i16>,
+    count: u64,
+    peak: u16,
+    squares: f64,
+}
+
+impl Sound {
+    /// Counts the samples from `from` on into the level; without `keep` they are dropped then.
+    fn measured(&mut self, from: usize, keep: bool) {
+        for s in &self.samples[from..] {
+            self.peak = self.peak.max(s.unsigned_abs());
+            self.squares += f64::from(*s) * f64::from(*s);
+        }
+        self.count += (self.samples.len() - from) as u64;
+        if !keep {
+            self.samples.clear();
+        }
+    }
+
+    fn level(&self) -> Level {
+        let full = f64::from(i16::MAX);
+        Level {
+            peak: f32::from(self.peak) / i16::MAX as f32,
+            rms: ((self.squares / self.count.max(1) as f64).sqrt() / full) as f32,
+        }
+    }
+
+    fn extracted(&self, path: &Path) -> Extracted {
+        Extracted {
+            path: path.to_path_buf(),
+            duration_s: self.count as f64 / f64::from(RATE),
+            peak: Some(self.level().peak),
+        }
+    }
+}
+
+/// A track being decoded, and what is made from it: all channels mixed (`None`), or single ones (from 1).
+struct Decoding {
+    id: u32,
+    decoder: Box<dyn AudioDecoder>,
+    outs: Vec<Out>,
+}
+
+struct Out {
+    /// Its place in the targets.
+    target: usize,
+    channel: Option<usize>,
+    resampler: Option<Resampler>,
+    sound: Sound,
+}
+
+/// Decodes the `targets` (a track's id and a channel, or `None` for all channels mixed) in one pass over the
+/// file. Without `keep` only their levels are measured. A target that has no decoder or no samples is an error
+/// of its own; the others go on.
+fn decode(
+    mut format: Box<dyn FormatReader>,
+    targets: &[(u32, Option<usize>)],
+    keep: bool,
+    pb: &ProgressBar,
+    cancel: &CancelToken,
+) -> Result<Vec<Result<Sound>>> {
+    let mut results: Vec<Option<Result<Sound>>> = targets.iter().map(|_| None).collect();
+    let mut decoding: Vec<Decoding> = Vec::new();
+    let mut total = None;
+    for (target, (id, channel)) in targets.iter().enumerate() {
+        let out = Out { target, channel: *channel, resampler: None, sound: Sound::default() };
+        if let Some(d) = decoding.iter_mut().find(|d| d.id == *id) {
+            d.outs.push(out);
+            continue;
+        }
+        let params = format.tracks().iter().find(|t| t.id == *id).and_then(|t| {
+            let params = t.codec_params.as_ref().and_then(|p| p.audio())?;
+            // Track length in frames, for the progress bar (time base is 1/sample_rate for audio tracks).
+            Some((params.clone(), t.num_frames.filter(|_| params.sample_rate.is_some())))
+        });
+        let Some((params, frames)) = params else {
+            results[target] = Some(Err(anyhow!("audio track has no codec parameters")));
+            continue;
+        };
+        match symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()) {
+            Ok(decoder) => {
+                if decoding.is_empty() {
+                    total = frames;
+                }
+                decoding.push(Decoding { id: *id, decoder, outs: vec![out] });
+            }
+            Err(e) => results[target] = Some(Err(Error::new(e).context("unsupported audio codec"))),
+        }
+    }
     if let Some(n) = total {
         pb.set_length(n);
     }
-    let mut resampler: Option<Resampler> = None;
+    // The bar follows the first track: the others are as long, or the bar waits at its end.
+    let first = decoding.first().map(|d| d.id);
     let mut interleaved: Vec<f32> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
-    let mut out_samples: Vec<i16> = Vec::new();
     let mut decoded_frames = 0u64;
 
-    loop {
+    while !decoding.is_empty() {
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
@@ -153,13 +263,19 @@ fn native(input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> R
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e).context("reading media"),
         };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let buf = match decoder.decode(&packet) {
+        let Some(i) = decoding.iter().position(|d| d.id == packet.track_id) else { continue };
+        let d = &mut decoding[i];
+        let buf = match d.decoder.decode(&packet) {
             Ok(b) => b,
             Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => continue,
-            Err(e) => return Err(e).context("decoding audio"),
+            // One track that cannot go on does not stop the others.
+            Err(e) => {
+                let why = format!("{e}");
+                for o in decoding.remove(i).outs {
+                    results[o.target] = Some(Err(anyhow!("{why}").context("decoding audio")));
+                }
+                continue;
+            }
         };
         let channels = buf.spec().channels().count().max(1);
         let rate = buf.spec().rate();
@@ -167,23 +283,250 @@ fn native(input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> R
         interleaved.resize(buf.samples_interleaved(), 0.0);
         buf.copy_to_slice_interleaved(&mut interleaved);
 
-        mono.clear();
-        mono.extend(interleaved.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
-        let rs = resampler.get_or_insert_with(|| Resampler::new(rate, RATE));
-        rs.push(&mono, &mut out_samples);
+        for o in &mut d.outs {
+            mono.clear();
+            match o.channel {
+                None => {
+                    mono.extend(interleaved.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+                }
+                Some(c) => {
+                    mono.extend(interleaved.chunks_exact(channels).map(|f| f.get(c - 1).copied().unwrap_or(0.0)));
+                }
+            }
+            let from = o.sound.samples.len();
+            o.resampler.get_or_insert_with(|| Resampler::new(rate, RATE)).push(&mono, &mut o.sound.samples);
+            o.sound.measured(from, keep);
+        }
+        if Some(packet.track_id) == first {
+            decoded_frames += frames as u64;
+            pb.set_position(decoded_frames);
+        }
+    }
+    for o in decoding.into_iter().flat_map(|d| d.outs) {
+        let Out { target, resampler, mut sound, .. } = o;
+        if let Some(mut rs) = resampler {
+            let from = sound.samples.len();
+            rs.finish(&mut sound.samples);
+            sound.measured(from, keep);
+        }
+        results[target] =
+            Some(if sound.count == 0 { Err(NoAudio("audio track has no samples".into()).into()) } else { Ok(sound) });
+    }
+    Ok(results.into_iter().map(|r| r.expect("every target has a result")).collect())
+}
 
-        decoded_frames += frames as u64;
-        pb.set_position(decoded_frames);
+/// The tracks of a file, for [`crate::tracks::list`].
+pub(crate) fn list_tracks(input: &Path, backend: Backend) -> Result<Vec<Track>> {
+    let probe = || {
+        let exe = which::which("ffmpeg").map_err(|_| anyhow!("ffmpeg not found on PATH"))?;
+        ffprobe_tracks(&exe, input)
+    };
+    match backend {
+        Backend::Native => native_tracks(input),
+        Backend::Ffmpeg => probe(),
+        Backend::Auto => native_tracks(input).or_else(|e| {
+            if !input.is_file() || which::which("ffmpeg").is_err() {
+                return Err(e);
+            }
+            probe()
+        }),
     }
-    let mut rs = resampler.ok_or_else(|| NoAudio("audio track has no samples".into()))?;
-    rs.finish(&mut out_samples);
-    if out_samples.is_empty() {
-        return Err(NoAudio("audio track has no samples".into()).into());
+}
+
+fn native_tracks(input: &Path) -> Result<Vec<Track>> {
+    let format = open(input)?;
+    let default = format.default_track(TrackType::Audio).map(|t| t.id);
+    let known = |id: u32| {
+        let t = format.tracks().iter().find(|t| t.id == id)?;
+        Some((t, t.codec_params.as_ref().and_then(|p| p.audio())?))
+    };
+    let fill = |out: &mut Track, id: u32| {
+        out.id = Some(id);
+        out.default = default == Some(id);
+        let Some((t, params)) = known(id) else { return };
+        if let Some(d) = symphonia::default::get_codecs().get_audio_decoder(params.codec) {
+            out.codec = d.codec.info.short_name.to_string();
+        }
+        out.channels = params.channels.as_ref().map(|c| c.count()).filter(|c| *c > 0);
+        out.duration_s = t.num_frames.zip(params.sample_rate).map(|(n, r)| n as f64 / f64::from(r)).or(out.duration_s);
+    };
+    // An MP4's header lists every audio track, so the numbers are ffmpeg's also when one has a codec
+    // the built-in decoder does not know.
+    if let Some(found) = mp4::audio_tracks(input).filter(|t| !t.is_empty()) {
+        return Ok(found
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut t = Track::new(i + 1, m.codec);
+                (t.language, t.title, t.duration_s, t.start_s) = (m.language, m.title, m.duration_s, m.start_s);
+                fill(&mut t, m.id);
+                t
+            })
+            .collect());
     }
-    let peak = out_samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32 / i16::MAX as f32;
-    pb.set_message("encoding FLAC");
-    write_flac(&out_samples, out)?;
-    Ok(Extracted { path: out.to_path_buf(), duration_s: out_samples.len() as f64 / RATE as f64, peak: Some(peak) })
+    Ok(format
+        .tracks()
+        .iter()
+        .filter(|t| t.codec_params.as_ref().is_some_and(|p| p.audio().is_some()))
+        .enumerate()
+        .map(|(i, t)| {
+            let mut out = Track::new(i + 1, "?".into());
+            out.language = t.language.clone().filter(|l| l != "und");
+            fill(&mut out, t.id);
+            out
+        })
+        .collect())
+}
+
+/// The tracks as `ffprobe`, next to `ffmpeg`, tells them.
+fn ffprobe_tracks(ffmpeg: &Path, input: &Path) -> Result<Vec<Track>> {
+    let out = command(&ffprobe(ffmpeg))
+        .args(["-v", "error", "-select_streams", "a", "-of", "json", "-show_entries"])
+        .arg(
+            "stream=codec_name,codec_tag_string,channels,start_time,duration:stream_tags=language,title:\
+             stream_disposition=default:format=start_time,duration",
+        )
+        .arg(input)
+        .output()
+        .context("cannot start ffprobe")?;
+    if !out.status.success() {
+        bail!("ffprobe: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("ffprobe's answer")?;
+    let secs = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite());
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let file_start = secs(&v["format"]["start_time"]).unwrap_or(0.0);
+    let mut tracks: Vec<Track> = Vec::new();
+    // ffmpeg's own pick: a track marked default, then the most channels, then the first.
+    let mut best: Option<(bool, usize)> = None;
+    let mut default = 0;
+    for (i, s) in v["streams"].as_array().into_iter().flatten().enumerate() {
+        let codec = text(&s["codec_name"]).or_else(|| text(&s["codec_tag_string"])).unwrap_or_else(|| "?".into());
+        let mut t = Track::new(i + 1, codec);
+        t.channels = s["channels"].as_u64().and_then(|c| usize::try_from(c).ok()).filter(|c| *c > 0);
+        t.language = text(&s["tags"]["language"]).filter(|l| l != "und");
+        t.title = text(&s["tags"]["title"]);
+        t.duration_s = secs(&s["duration"]).or_else(|| secs(&v["format"]["duration"]));
+        t.start_s = secs(&s["start_time"]).map_or(0.0, |s| (s - file_start).max(0.0));
+        let score = (s["disposition"]["default"].as_u64() == Some(1), t.channels.unwrap_or(0));
+        if best.is_none_or(|b| score > b) {
+            (best, default) = (Some(score), i);
+        }
+        tracks.push(t);
+    }
+    if let Some(t) = tracks.get_mut(default) {
+        t.default = true;
+    }
+    // Older ffmpeg versions do not tell the name of an MP4's track.
+    if let Some(names) = mp4::audio_tracks(input).filter(|n| n.len() == tracks.len()) {
+        for (t, n) in tracks.iter_mut().zip(names) {
+            t.title = t.title.take().or(n.title);
+        }
+    }
+    Ok(tracks)
+}
+
+/// The audio of one [`Source`].
+pub(crate) struct SourceAudio {
+    /// `path` is empty when only the level was wanted.
+    pub audio: Extracted,
+    pub level: Level,
+}
+
+/// Extracts every one of `sources` into `dir` (`2.flac`), or only measures them without one. An error in the
+/// list is of that source alone.
+pub(crate) fn extract_sources(
+    input: &Path,
+    tracks: &[Track],
+    sources: &[Source],
+    dir: Option<&Path>,
+    backend: Backend,
+    pb: &ProgressBar,
+    cancel: &CancelToken,
+) -> Result<Vec<Result<SourceAudio>>> {
+    let ffmpeg = which::which("ffmpeg").ok().filter(|_| backend != Backend::Native);
+    let by_ffmpeg = |exe: &Path, s: Source| ffmpeg_source(exe, input, s, dir, pb, cancel);
+    if backend == Backend::Ffmpeg {
+        let exe = ffmpeg.ok_or_else(|| anyhow!("ffmpeg not found on PATH"))?;
+        return each(sources, cancel, |s| by_ffmpeg(&exe, s));
+    }
+    // A file only ffprobe could open has no ids.
+    let ids: Option<Vec<_>> =
+        sources.iter().map(|s| Some((tracks.iter().find(|t| t.number == s.track)?.id?, s.channel))).collect();
+    let native = match ids {
+        Some(ids) => open(input).and_then(|f| decode(f, &ids, dir.is_some(), pb, cancel)),
+        None => Err(anyhow!("the built-in decoder cannot open the file")),
+    };
+    let sounds = match (native, &ffmpeg) {
+        (Ok(s), _) => s,
+        (Err(e), Some(exe)) if !cancel.is_cancelled() => {
+            log::info!("built-in decoder failed on {} ({e:#}), falling back to ffmpeg", input.display());
+            return each(sources, cancel, |s| by_ffmpeg(exe, s));
+        }
+        (Err(e), _) => return Err(e),
+    };
+    if dir.is_some() {
+        pb.set_message("encoding FLAC");
+    }
+    let mut out = Vec::new();
+    for (sound, source) in sounds.into_iter().zip(sources) {
+        out.push(match (sound, &ffmpeg) {
+            (Ok(sound), _) => {
+                let path = dir.map(|d| flac_path(d, *source)).unwrap_or_default();
+                if dir.is_some() {
+                    write_flac(&sound.samples, &path)?;
+                }
+                Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level() })
+            }
+            (Err(e), Some(exe)) if !e.is::<NoAudio>() => {
+                log::info!("built-in decoder failed on track {} ({e:#}), falling back to ffmpeg", source.track);
+                stop_only_when_cancelled(by_ffmpeg(exe, *source))?
+            }
+            (Err(e), _) => Err(e),
+        });
+    }
+    Ok(out)
+}
+
+fn each<T>(sources: &[Source], cancel: &CancelToken, f: impl Fn(Source) -> Result<T>) -> Result<Vec<Result<T>>> {
+    let mut out = Vec::new();
+    for s in sources {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        out.push(stop_only_when_cancelled(f(*s))?);
+    }
+    Ok(out)
+}
+
+/// An error of one source stays with it; being cancelled ends everything.
+fn stop_only_when_cancelled<T>(r: Result<T>) -> Result<Result<T>> {
+    match r {
+        Err(e) if e.is::<Cancelled>() => Err(e),
+        r => Ok(r),
+    }
+}
+
+fn flac_path(dir: &Path, source: Source) -> PathBuf {
+    dir.join(format!("{}.flac", source.key()))
+}
+
+/// One source through ffmpeg; what it wrote is decoded once more for the level and the exact length.
+fn ffmpeg_source(
+    exe: &Path,
+    input: &Path,
+    source: Source,
+    dir: Option<&Path>,
+    pb: &ProgressBar,
+    cancel: &CancelToken,
+) -> Result<SourceAudio> {
+    let scratch = tempfile::Builder::new().prefix("sonisub-").tempdir().context("cannot create temp dir")?;
+    let path = flac_path(dir.unwrap_or(scratch.path()), source);
+    run_ffmpeg(exe, input, &path, Some(source), pb, cancel)?;
+    let format = open(&path)?;
+    let id = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("audio track has no samples".into()))?.id;
+    let sound = decode(format, &[(id, None)], false, &ProgressBar::hidden(), cancel)?.pop().expect("one target")?;
+    Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level() })
 }
 
 fn write_flac(samples: &[i16], out: &Path) -> Result<()> {
@@ -205,14 +548,34 @@ fn write_flac(samples: &[i16], out: &Path) -> Result<()> {
 }
 
 fn with_ffmpeg(exe: &Path, input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> Result<Extracted> {
+    run_ffmpeg(exe, input, out, None, pb, cancel)
+}
+
+/// `source`: this track or channel; `None` leaves the choice to ffmpeg.
+fn run_ffmpeg(
+    exe: &Path,
+    input: &Path,
+    out: &Path,
+    source: Option<Source>,
+    pb: &ProgressBar,
+    cancel: &CancelToken,
+) -> Result<Extracted> {
     let duration = probe_duration(exe, input);
     if let Some(d) = duration {
         pb.set_length((d * 1000.0) as u64);
     }
     pb.set_message("ffmpeg");
+    let mut pick: Vec<String> = Vec::new();
+    if let Some(s) = source {
+        pick.extend(["-map".into(), format!("0:a:{}", s.track - 1)]);
+        if let Some(c) = s.channel {
+            pick.extend(["-af".into(), format!("pan=mono|c0=c{}", c - 1)]);
+        }
+    }
     let mut child = command(exe)
         .args(["-hide_banner", "-nostats", "-loglevel", "error", "-y", "-i"])
         .arg(input)
+        .args(pick)
         .args(["-vn", "-ac", "1", "-ar", &RATE.to_string(), "-c:a", "flac", "-progress", "pipe:1"])
         .arg(out)
         .stdout(Stdio::piped())
@@ -243,9 +606,12 @@ fn with_ffmpeg(exe: &Path, input: &Path, out: &Path, pb: &ProgressBar, cancel: &
     Ok(Extracted { path: out.to_path_buf(), duration_s: duration.unwrap_or(last_ms as f64 / 1000.0), peak: None })
 }
 
+fn ffprobe(ffmpeg: &Path) -> PathBuf {
+    ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })
+}
+
 fn probe_duration(ffmpeg: &Path, input: &Path) -> Option<f64> {
-    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
-    let out = command(&ffprobe)
+    let out = command(&ffprobe(ffmpeg))
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
         .arg(input)
         .output()

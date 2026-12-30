@@ -3,11 +3,16 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
 
 pub fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
@@ -177,4 +182,30 @@ fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
+}
+
+/// Decodes a FLAC file: (sample rate, channels, mono samples).
+pub fn read_flac(path: &Path) -> (u32, usize, Vec<f32>) {
+    let mss = MediaSourceStream::new(Box::new(std::fs::File::open(path).unwrap()), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+        .unwrap();
+    let track = format.default_track(TrackType::Audio).unwrap();
+    let id = track.id;
+    let params = track.codec_params.as_ref().unwrap().audio().unwrap().clone();
+    let mut dec =
+        symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).unwrap();
+    let (mut rate, mut channels, mut out) = (0, 0, Vec::new());
+    while let Some(p) = format.next_packet().unwrap() {
+        if p.track_id != id {
+            continue;
+        }
+        let buf = dec.decode(&p).unwrap();
+        rate = buf.spec().rate();
+        channels = buf.spec().channels().count();
+        let mut s = vec![0f32; buf.samples_interleaved()];
+        buf.copy_to_slice_interleaved(&mut s);
+        out.extend(s);
+    }
+    (rate, channels, out)
 }

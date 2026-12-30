@@ -5,6 +5,10 @@
 //! (`fraction`, 0..=1, when known) and `overall`, the whole job as one number in 0..=1 weighted by
 //! [`Stage::weight`], so a caller can draw a single bar. Both only ever go up.
 //!
+//! A job that transcribes several audio tracks goes through upload, transcribe and download once per track:
+//! [`Progress::track`] says which one, `stage` and `fraction` start again with each, and `overall` still only
+//! goes up.
+//!
 //! Extraction and upload report real fractions (frames decoded or ffmpeg's time over the duration,
 //! bytes sent over the file size). Soniox only says `queued` / `processing`, so the fraction while it
 //! transcribes is an estimate: time elapsed over the expected time, held at [`TRANSCRIBE_CAP`] until
@@ -70,6 +74,8 @@ pub struct Progress {
     /// While transcribing: the estimated time left. `None` when the estimate has run out (Soniox is
     /// still working) and in the other stages.
     pub remaining: Option<Duration>,
+    /// With several audio tracks to transcribe, which one this is about and how many there are: `(2, 3)`.
+    pub track: Option<(usize, usize)>,
 }
 
 /// The callback in [`crate::job::Options::on_progress`]: `Callback::new(|p| ...)`. It is called often,
@@ -129,11 +135,23 @@ fn blend(old: Option<f64>, audio_s: f64, elapsed: Duration) -> f64 {
 pub(crate) struct Reporter {
     cb: Option<Callback>,
     last: Mutex<(Stage, f32, f32, Option<Progress>)>,
+    /// The track being transcribed and their number, from 1.
+    track: Mutex<Option<(usize, usize)>>,
 }
 
 impl Reporter {
     pub fn new(cb: Option<Callback>) -> Self {
-        Self { cb, last: Mutex::new((Stage::Extracting, 0.0, 0.0, None)) }
+        Self { cb, last: Mutex::new((Stage::Extracting, 0.0, 0.0, None)), track: Mutex::new(None) }
+    }
+
+    /// Track `k` of `n` (from 1) goes through the stages from upload to download.
+    pub fn track(&self, k: usize, n: usize) {
+        if n < 2 {
+            return;
+        }
+        *self.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((k, n));
+        let mut last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (last.0, last.1) = (Stage::Uploading, 0.0);
     }
 
     pub fn emit(&self, stage: Stage, fraction: Option<f32>, detail: Option<String>, remaining: Option<Duration>) {
@@ -150,8 +168,18 @@ impl Reporter {
             }
             let fraction = if same_stage { fraction.map(|f| f.max(last.1)) } else { fraction };
             let known = if same_stage { last.1 } else { 0.0 };
-            let overall = (stage.start() + stage.weight() * fraction.unwrap_or(known)).max(last.2).min(1.0);
-            let report = Progress { stage, fraction, overall, detail, remaining };
+            let mut overall = stage.start() + stage.weight() * fraction.unwrap_or(known);
+            let track = self.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).filter(|_| {
+                // Before and after them the stages are the whole job's.
+                stage > Stage::Extracting && stage < Stage::Writing
+            });
+            if let Some((k, n)) = track {
+                let (from, to) = (Stage::Uploading.start(), Stage::Writing.start());
+                let share = (k - 1) as f32 + (overall - from) / (to - from);
+                overall = from + (to - from) * share / n as f32;
+            }
+            let overall = overall.max(last.2).min(1.0);
+            let report = Progress { stage, fraction, overall, detail, remaining, track };
             // Nothing new to say.
             if last.3.as_ref() == Some(&report) {
                 return;
@@ -300,6 +328,28 @@ mod tests {
         let log = log.lock().unwrap();
         assert_eq!(log[1].fraction, None);
         assert_eq!(log[2].fraction, Some(0.3), "not pinned to the stage before");
+    }
+
+    #[test]
+    fn several_tracks_start_the_stages_again_and_overall_goes_up() {
+        let log: Arc<Mutex<Vec<Progress>>> = Arc::default();
+        let l = log.clone();
+        let rep = Reporter::new(Some(Callback::new(move |p| l.lock().unwrap().push(p))));
+        rep.mark(Stage::Extracting, 1.0);
+        for k in 1..=2 {
+            rep.track(k, 2);
+            for stage in [Stage::Uploading, Stage::Transcribing, Stage::Downloading] {
+                rep.mark(stage, 0.5);
+                rep.mark(stage, 1.0);
+            }
+        }
+        rep.mark(Stage::Writing, 1.0);
+        let log = log.lock().unwrap();
+        assert!(log.windows(2).all(|w| w[0].overall <= w[1].overall), "{log:?}");
+        let second = log.iter().find(|p| p.track == Some((2, 2))).unwrap();
+        assert_eq!((second.stage, second.fraction), (Stage::Uploading, Some(0.5)));
+        assert!((second.overall - (0.15 + 0.4 + 0.0375)).abs() < 1e-4, "{second:?}");
+        assert_eq!((log[0].track, log.last().unwrap().track, log.last().unwrap().overall), (None, None, 1.0));
     }
 
     #[test]

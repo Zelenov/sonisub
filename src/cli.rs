@@ -4,6 +4,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use sonisub::captions::{self, ass};
 use sonisub::job::Format;
+use sonisub::tracks::Choice;
 use sonisub::{audio, job, soniox, srt};
 
 /// Generate .srt subtitles for video/audio files with Soniox speech-to-text.
@@ -35,6 +36,16 @@ pub enum Command {
     Languages {
         #[command(flatten)]
         api: ApiArgs,
+    },
+    /// List the audio tracks of video files: number, codec, channels, language, length, loudness, name.
+    Tracks {
+        /// Video or audio files, or folders.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// How to read the audio.
+        #[arg(long, value_enum, default_value_t = audio::Backend::Auto)]
+        audio: audio::Backend,
     },
     /// Write subtitles from a CAPT file or saved words (a JSON list of words with timing), without transcribing again.
     Render(Box<RenderArgs>),
@@ -134,6 +145,22 @@ pub struct RunArgs {
     /// How to extract audio.
     #[arg(long, value_enum, default_value_t = audio::Backend::Auto)]
     pub audio: audio::Backend,
+
+    /// Audio track to transcribe: a number as `sonisub tracks` lists them, or all. Repeatable, or comma separated.
+    /// Each track is transcribed (and paid for) on its own; with several, the speakers are named by track. Silent
+    /// tracks are not sent. Default: the file's default track, or the loudest other one if that is silent.
+    #[arg(long = "audio-track", value_name = "N|all", value_delimiter = ',', value_parser = Choice::parse, help_heading = "Audio tracks")]
+    pub audio_tracks: Vec<Choice>,
+
+    /// Transcribe every channel of a stereo track on its own, like a track: for two microphones recorded as left and
+    /// right.
+    #[arg(long, help_heading = "Audio tracks")]
+    pub split_channels: bool,
+
+    /// With several tracks, keep both copies of speech that two microphones heard. By default the one recognised
+    /// with more confidence stays.
+    #[arg(long, help_heading = "Audio tracks")]
+    pub keep_duplicates: bool,
 
     /// Directory for temporary audio. Default: system temp.
     #[arg(long)]
@@ -297,6 +324,9 @@ impl RunArgs {
             context: self.context.clone(),
             diarization: !self.no_diarization,
             audio: self.audio,
+            audio_tracks: Choice::of(&self.audio_tracks),
+            split_channels: self.split_channels,
+            keep_duplicates: self.keep_duplicates,
             temp_dir: self.temp_dir.clone(),
             keep_audio: self.keep_audio,
             keep_json: !self.no_json,
