@@ -17,7 +17,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
 use crate::cancel::{CancelToken, Cancelled};
-use crate::tracks::{Source, Track};
+use crate::tracks::{self, Source, Track};
 
 pub const RATE: u32 = 16_000;
 
@@ -132,7 +132,7 @@ pub fn extract(
         Backend::Native => native(input, out, pb, cancel),
         Backend::Ffmpeg => {
             let exe = ffmpeg().ok_or_else(|| anyhow!("ffmpeg not found on PATH"))?;
-            with_ffmpeg(&exe, input, out, pb, cancel)
+            with_ffmpeg(&exe, input, out, None, pb, cancel)
         }
         Backend::Auto => match native(input, out, pb, cancel) {
             Ok(x) => Ok(x),
@@ -141,7 +141,11 @@ pub fn extract(
                 Some(exe) => {
                     pb.println(format!("  built-in decoder failed ({e:#}), falling back to ffmpeg"));
                     log::info!("built-in decoder failed on {} ({e:#}), falling back to ffmpeg", input.display());
-                    with_ffmpeg(&exe, input, out, pb, cancel)
+                    // The same track `tracks::list` calls the default, also where ffmpeg would take another.
+                    let tracks = tracks::list(input, backend).unwrap_or_default();
+                    let default = tracks.iter().find(|t| t.default && tracks.len() > 1);
+                    let source = default.map(|t| Source { track: t.number, channel: None });
+                    with_ffmpeg(&exe, input, out, source, pb, cancel)
                 }
                 None => Err(e.context("built-in decoder failed and ffmpeg is not on PATH")),
             },
@@ -460,8 +464,15 @@ fn write_flac(samples: &[i16], out: &Path) -> Result<()> {
     std::fs::write(out, bytes).with_context(|| format!("cannot write {}", out.display()))
 }
 
-fn with_ffmpeg(exe: &Path, input: &Path, out: &Path, pb: &ProgressBar, cancel: &CancelToken) -> Result<Extracted> {
-    let mut done = run_ffmpeg(exe, input, out, None, pb, cancel)?;
+fn with_ffmpeg(
+    exe: &Path,
+    input: &Path,
+    out: &Path,
+    source: Option<Source>,
+    pb: &ProgressBar,
+    cancel: &CancelToken,
+) -> Result<Extracted> {
+    let mut done = run_ffmpeg(exe, input, out, source, pb, cancel)?;
     // Silence is not sent whoever decoded it.
     match measure_flac(out, cancel) {
         Ok(sound) => done.peak = Some(sound.level().peak),

@@ -122,12 +122,12 @@ clip.MP4
 `--audio-track 2` transcribes that track, `--audio-track 1,2` or `--audio-track all` several into one transcript,
 the speakers named by track ("Track 1 (Anna lav)"; with two voices on it, "Track 1 (Anna lav) - speaker 2").
 
-- `--speaker-names Anna,Bob` names the tracks: the first name is the first track's (silent ones count), whoever
+- `--speaker-names Anna,Bob` names the tracks: the first name is the first track's in the file (silent ones count), whoever
   speaks first and however many voices are on it.
 - Each track is sent and paid for on its own, so the plan with the cost comes first; silent tracks are not sent. If
   one track fails, the finished ones wait in `clip.soniox.partial.json` for the next run, which does not pay for them again.
 - Speech that two microphones heard is kept once, from the track where it was recognised with more confidence;
-  `--keep-duplicates` keeps both. Words the second microphone misheard are not the same words, so they stay.
+  `--keep-duplicates` keeps both, for free from what is saved: `sonisub clip.soniox.json -f --keep-duplicates`. Words the second microphone misheard are not the same words, so they stay.
 - `--split-channels` treats the channels of a stereo track like tracks: for two microphones recorded left and right.
 - A CAPT file keeps the tracks (`tracks:1,2`) and where each speaker came from (`speaker:2 name:"Track 2 (Bob lav)" track:2`),
   also through `sonisub render`, where `--speaker-names` names the tracks too.
@@ -253,6 +253,9 @@ error `cancel::Cancelled`; what was created on Soniox is still deleted. Requests
 after 60 s and are retried. Failed remote deletes are logged with the `log` crate and counted by
 `Client::failed_deletes`. `reqwest::blocking::Client` must not be created or dropped on an async runtime
 thread, so create the `Client` where the job runs. On Windows, ffmpeg and ffprobe run without a console window.
+
+To choose audio tracks, set `Options::audio_tracks` (`tracks::Choice`); `tracks::list` tells what a file has and
+`tracks::measure` also how loud it is.
 
 To show progress without a console, set `Options::on_progress` to `progress::Callback::new(|p| ..)`. Each
 `Progress` names the stage (extracting, uploading, transcribing, downloading, writing), how far it is, and

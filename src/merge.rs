@@ -352,7 +352,9 @@ pub(crate) fn rename_tracks(doc: &mut Doc, names: &[String]) -> bool {
         let key = value("channel").map_or(track.clone(), |c| format!("{track}.{c}"));
         let name = tracks.iter().position(|t| *t == key).and_then(|i| names.get(i)).map(|n| n.trim());
         if let Some(name) = name.filter(|n| !n.is_empty()) {
-            let voice = s.name.as_deref().and_then(|n| n.rfind(VOICE).map(|at| &n[at..])).unwrap_or_default();
+            let voice =
+                s.name.as_deref().and_then(|n| n.rsplit_once(VOICE)).filter(|(_, n)| n.parse::<usize>().is_ok());
+            let voice = voice.map(|(_, n)| format!("{VOICE}{n}")).unwrap_or_default();
             s.name = Some(format!("{name}{voice}"));
         }
     }

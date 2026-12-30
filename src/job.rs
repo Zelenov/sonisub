@@ -301,8 +301,6 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
             if keep {
                 std::fs::write(&cache, serde_json::to_string_pretty(&t)?)
                     .with_context(|| format!("cannot write {}", cache.display()))?;
-            }
-            if keep {
                 partial.done(&tracks);
             }
             (t, keep.then_some(cache), false, secs, tracks)
@@ -379,7 +377,7 @@ pub(crate) struct Wanted {
 impl Wanted {
     /// The file's only track, whole: the same as not choosing one.
     fn is_all_there_is(&self) -> bool {
-        self.tracks.len() == 1 && self.sources.iter().all(|s| s.channel.is_none())
+        self.tracks.len() == 1 && self.tracks[0].decodable && self.sources.iter().all(|s| s.channel.is_none())
     }
 
     /// Seconds of audio of all sources together, when the header has them all.

@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::ProgressBar;
 use serde_json::{Value, json};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::TrackType;
 
 use crate::audio::{self, Backend, Level, command, ffprobe, open};
@@ -38,6 +39,8 @@ pub struct Track {
     pub level: Option<Level>,
     /// The built-in decoder's id of the track; `None` when it cannot open the file.
     pub(crate) id: Option<u32>,
+    /// The built-in decoder has a decoder for it.
+    pub(crate) decodable: bool,
 }
 
 impl Track {
@@ -53,6 +56,7 @@ impl Track {
             default: false,
             level: None,
             id: None,
+            decodable: false,
         }
     }
 
@@ -78,17 +82,31 @@ pub fn list(input: &Path, backend: Backend) -> Result<Vec<Track>> {
         Backend::Ffmpeg => probe(),
         Backend::Auto => match native_tracks(input, mp4.as_deref()) {
             Ok(mut tracks) => {
+                let had_default = tracks.iter().any(|t| t.default);
                 // An MP4's header is read in full. What the built-in decoder does not tell about other files
                 // (names, lengths, starts, tracks of an unknown codec) ffprobe does, if there is one.
-                if mp4.is_some() && tracks.iter().all(|t| t.channels.is_some() && t.duration_s.is_some()) {
+                if mp4.is_some()
+                    && tracks.iter().all(|t| t.channels.is_some() && t.duration_s.is_some())
+                    && tracks.iter().any(|t| t.default && t.decodable)
+                {
                     return Ok(tracks);
                 }
-                let Ok(more) = probe() else { return Ok(tracks) };
+                let Ok(more) = probe() else {
+                    if let Some(t) = tracks.first_mut().filter(|_| !had_default) {
+                        t.default = true;
+                    }
+                    return Ok(tracks);
+                };
                 if more.len() != tracks.len() {
                     // The numbers must be ffmpeg's, so ffmpeg reads the file.
                     return Ok(if mp4.is_some() { tracks } else { more });
                 }
+                // ffmpeg decodes the default track then, so it is the one ffmpeg takes.
+                let theirs = !tracks.iter().any(|t| t.default && t.decodable);
                 for (t, m) in tracks.iter_mut().zip(more) {
+                    if theirs {
+                        t.default = m.default;
+                    }
                     t.channels = t.channels.or(m.channels);
                     t.duration_s = t.duration_s.or(m.duration_s);
                     if t.codec == "?" {
@@ -120,6 +138,8 @@ fn native_tracks(input: &Path, mp4: Option<&[mp4::AudioTrack]>) -> Result<Vec<Tr
         out.id = Some(id);
         out.default = default == Some(id);
         let Some((t, params)) = known(id) else { return };
+        out.decodable =
+            symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).is_ok();
         if let Some(d) = symphonia::default::get_codecs().get_audio_decoder(params.codec) {
             out.codec = d.codec.info.short_name.to_string();
         }
@@ -177,7 +197,11 @@ fn ffprobe_tracks(ffmpeg: &Path, input: &Path) -> Result<Vec<Track>> {
     }
     let v: Value = serde_json::from_slice(&out.stdout).context("ffprobe's answer")?;
     let secs = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite());
-    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let text = |v: &Value| {
+        // A line break in a name would break the lines of the subtitles.
+        let s: String = v.as_str()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        Some(s.trim().to_string()).filter(|s| !s.is_empty())
+    };
     let file_start = secs(&v["format"]["start_time"]).unwrap_or(0.0);
     let mut tracks: Vec<Track> = Vec::new();
     // ffmpeg's own pick: a track marked default, then the most channels, then the first.
@@ -245,6 +269,7 @@ pub enum Choice {
 
 /// What one transcription is made from: a track, or one channel of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct Source {
     /// The track, from 1.
     pub track: usize,

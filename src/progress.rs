@@ -3,11 +3,10 @@
 //!
 //! One job passes through [`Stage`]s in order. Each report names the stage, how far it is
 //! (`fraction`, 0..=1, when known) and `overall`, the whole job as one number in 0..=1 weighted by
-//! [`Stage::weight`], so a caller can draw a single bar. Both only ever go up.
+//! [`Stage::weight`], so a caller can draw a single bar. `overall` only ever goes up; `fraction` does within a stage.
 //!
 //! A job that transcribes several audio tracks goes through upload, transcribe and download once per track:
-//! [`Progress::track`] says which one, `stage` and `fraction` start again with each, and `overall` still only
-//! goes up.
+//! [`Progress::track`] says which one, `stage` and `fraction` start again with each.
 //!
 //! Extraction and upload report real fractions (frames decoded or ffmpeg's time over the duration,
 //! bytes sent over the file size). Soniox only says `queued` / `processing`, so the fraction while it

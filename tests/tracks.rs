@@ -555,3 +555,53 @@ fn names_go_to_the_tracks_when_a_capt_file_is_rendered_too() {
     assert_eq!(d2.read("r.srt"), direct);
     assert!(d2.read("r.capt").contains("\ntracks:1,2,3\n"));
 }
+
+/// Two tracks of a codec only ffmpeg decodes; `flagged` is the one marked as default.
+fn opus(d: &Dir, sources: [&str; 2], flagged: usize) -> PathBuf {
+    let path = d.path("clip.mkv");
+    let mut ffmpeg = std::process::Command::new(which::which("ffmpeg").unwrap());
+    ffmpeg.args(["-loglevel", "error"]);
+    for s in sources {
+        ffmpeg.args(["-f", "lavfi", "-t", "2", "-i", s]);
+    }
+    ffmpeg.args(["-map", "0", "-map", "1", "-c:a", "libopus", "-disposition:a", "0"]);
+    ffmpeg.args([format!("-disposition:a:{}", flagged - 1), "default".into()]).arg(&path);
+    assert!(ffmpeg.status().unwrap().success());
+    path
+}
+
+#[test]
+fn the_default_track_is_the_one_ffmpeg_takes_when_only_ffmpeg_can_decode_it() {
+    let has_opus = || {
+        let out = std::process::Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).contains("libopus").then_some(())
+    };
+    if has_opus().is_none() {
+        eprintln!("no ffmpeg with libopus, skipped");
+        return;
+    }
+    let (tone, silence) = ("sine=f=440", "anullsrc=r=48000:cl=mono");
+    let run = |d: &Dir, input: &Path, tracks: Choice, mock: &MockSoniox| {
+        let opts = Options { audio: Backend::Auto, force: false, ..d.options(tracks) };
+        let client = Client::new(&mock.url, "key").unwrap();
+        job::process(input, &d.path("clip.srt"), &opts, Some(&client))
+    };
+
+    // Track 2 is the default: what a plain run saves is of track 2, not of track 1.
+    let d = Dir::new();
+    let input = opus(&d, ["sine=f=880", tone], 2);
+    let listed = tracks::list(&input, Backend::Auto).unwrap();
+    assert_eq!(listed.iter().map(|t| t.default).collect::<Vec<_>>(), [false, true]);
+    let mock = soniox(vec![Some(anna())]);
+    run(&d, &input, Choice::Default, &mock).unwrap();
+    assert!(run(&d, &input, Choice::Numbers(vec![1]), &mock).is_err());
+    run(&d, &input, Choice::Numbers(vec![2]), &mock).unwrap();
+    assert_eq!(jobs(&mock), 1);
+
+    // The default is silent: the first track is heard.
+    let d = Dir::new();
+    let input = opus(&d, [tone, silence], 2);
+    let mock = soniox(vec![Some(anna())]);
+    let out = run(&d, &input, Choice::Default, &mock).unwrap();
+    assert_eq!(used(&out), [("Track 2".to_string(), "silent"), sent("Track 1")]);
+}

@@ -143,7 +143,8 @@ pub enum Action {
 pub struct Planned {
     pub item: Item,
     pub action: Action,
-    /// How many transcriptions it needs at most (silent ones are found when they are decoded): one per audio track or channel, 0 when nothing is sent.
+    /// How many transcriptions it needs at most: one per audio track or channel, 0 when nothing is sent. Silent
+    /// ones are only found when they are decoded.
     pub uploads: usize,
 }
 
