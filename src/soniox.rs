@@ -18,7 +18,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cancel::{CancelToken, Cancelled};
-use crate::merge::DUPLICATE;
+
+/// Marks a token of the worse copy of speech heard on two tracks ([`crate::merge`]); readers leave it out.
+pub(crate) const DUPLICATE: &str = "duplicate";
 
 /// The Soniox REST API.
 pub const DEFAULT_BASE: &str = "https://api.soniox.com/v1";

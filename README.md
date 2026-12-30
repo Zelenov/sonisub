@@ -121,7 +121,8 @@ clip.MP4
 
 `--audio-track 2` transcribes that track, `--audio-track 1,2` or `--audio-track all` several into one transcript. The
 speakers are then named by track ("Track 1 (Anna lav)"; with two voices on it, "Track 1 (Anna lav) - speaker 2") and
-`--speaker-names` replaces the names. Each track is sent and paid for on its own, so the plan with the cost comes
+`--speaker-names Anna,Bob` replaces the names, in the order of the tracks, whoever speaks first (sonisub reads a track's name from MP4 and MOV itself, from other files with
+`ffmpeg`). Each track is sent and paid for on its own, so the plan with the cost comes
 first; silent tracks are not sent. If one track fails, the finished ones wait in `clip.soniox.partial.json` for the
 next run.
 

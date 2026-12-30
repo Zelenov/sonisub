@@ -61,6 +61,7 @@ pub const SILENCE_PEAK: f32 = 0.001;
 
 /// How loud a track is, over its whole length.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Level {
     /// Highest sample, 0..1.
     pub peak: f32,
@@ -159,6 +160,8 @@ struct Sound {
     count: u64,
     peak: u16,
     squares: f64,
+    /// Seconds from the first packet of the file to the first of this track.
+    start_s: f64,
 }
 
 impl Sound {
@@ -252,6 +255,10 @@ fn decode(
     let mut interleaved: Vec<f32> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
     let mut decoded_frames = 0u64;
+    let bases: Vec<_> = format.tracks().iter().map(|t| (t.id, t.time_base)).collect();
+    // When the file's first packet is, and which tracks have had theirs.
+    let mut began: Option<f64> = None;
+    let mut seen: Vec<u32> = Vec::new();
 
     while !decoding.is_empty() {
         if cancel.is_cancelled() {
@@ -263,8 +270,19 @@ fn decode(
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e).context("reading media"),
         };
+        let first_packet = !seen.contains(&packet.track_id);
+        let mut start_s = 0.0;
+        if first_packet {
+            seen.push(packet.track_id);
+            let base = bases.iter().find(|(id, _)| *id == packet.track_id).and_then(|(_, b)| *b);
+            let at = base.and_then(|b| b.calc_time(packet.pts)).map_or(0.0, |t| t.as_secs_f64().max(0.0));
+            start_s = (at - *began.get_or_insert(at)).max(0.0);
+        }
         let Some(i) = decoding.iter().position(|d| d.id == packet.track_id) else { continue };
         let d = &mut decoding[i];
+        if first_packet {
+            d.outs.iter_mut().for_each(|o| o.sound.start_s = start_s);
+        }
         let buf = match d.decoder.decode(&packet) {
             Ok(b) => b,
             Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => continue,
@@ -324,18 +342,39 @@ pub(crate) fn list_tracks(input: &Path, backend: Backend) -> Result<Vec<Track>> 
     match backend {
         Backend::Native => native_tracks(input),
         Backend::Ffmpeg => probe(),
-        Backend::Auto => native_tracks(input).or_else(|e| {
-            if !input.is_file() || which::which("ffmpeg").is_err() {
-                return Err(e);
+        Backend::Auto => match native_tracks(input) {
+            Ok(mut tracks) => {
+                // An MP4's header is read in full. What the built-in decoder does not tell about other files
+                // (names, lengths, starts, tracks of an unknown codec) ffprobe does, if there is one.
+                let mp4 = mp4::audio_tracks(input).is_some();
+                if mp4 && tracks.iter().all(|t| t.channels.is_some()) {
+                    return Ok(tracks);
+                }
+                let Ok(more) = probe() else { return Ok(tracks) };
+                if more.len() != tracks.len() {
+                    // The numbers must be ffmpeg's, so ffmpeg reads the file.
+                    return Ok(if mp4 { tracks } else { more });
+                }
+                for (t, m) in tracks.iter_mut().zip(more) {
+                    t.channels = t.channels.or(m.channels);
+                    if !mp4 {
+                        (t.title, t.start_s) = (m.title, m.start_s);
+                        t.duration_s = m.duration_s.or(t.duration_s);
+                    }
+                }
+                Ok(tracks)
             }
-            probe()
-        }),
+            Err(e) if !input.is_file() || which::which("ffmpeg").is_err() => Err(e),
+            Err(_) => probe(),
+        },
     }
 }
 
 fn native_tracks(input: &Path) -> Result<Vec<Track>> {
     let format = open(input)?;
     let default = format.default_track(TrackType::Audio).map(|t| t.id);
+    let whole = format.media_info();
+    let whole_s = whole.time_base.zip(whole.duration).and_then(|(b, d)| b.calc_duration(d)).map(|t| t.as_secs_f64());
     let known = |id: u32| {
         let t = format.tracks().iter().find(|t| t.id == id)?;
         Some((t, t.codec_params.as_ref().and_then(|p| p.audio())?))
@@ -372,6 +411,7 @@ fn native_tracks(input: &Path) -> Result<Vec<Track>> {
         .map(|(i, t)| {
             let mut out = Track::new(i + 1, "?".into());
             out.language = t.language.clone().filter(|l| l != "und");
+            out.duration_s = whole_s;
             fill(&mut out, t.id);
             out
         })
@@ -431,6 +471,8 @@ pub(crate) struct SourceAudio {
     /// `path` is empty when only the level was wanted.
     pub audio: Extracted,
     pub level: Level,
+    /// Where the track begins by its first packet; an MP4's edit list ([`Track::start_s`]) is not in it.
+    pub start_s: f64,
 }
 
 /// Extracts every one of `sources` into `dir` (`2.flac`), or only measures them without one. An error in the
@@ -476,7 +518,7 @@ pub(crate) fn extract_sources(
                 if dir.is_some() {
                     write_flac(&sound.samples, &path)?;
                 }
-                Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level() })
+                Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level(), start_s: sound.start_s })
             }
             (Err(e), Some(exe)) if !e.is::<NoAudio>() => {
                 log::info!("built-in decoder failed on track {} ({e:#}), falling back to ffmpeg", source.track);
@@ -526,7 +568,7 @@ fn ffmpeg_source(
     let format = open(&path)?;
     let id = format.default_track(TrackType::Audio).ok_or_else(|| NoAudio("audio track has no samples".into()))?.id;
     let sound = decode(format, &[(id, None)], false, &ProgressBar::hidden(), cancel)?.pop().expect("one target")?;
-    Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level() })
+    Ok(SourceAudio { audio: sound.extracted(&path), level: sound.level(), start_s: 0.0 })
 }
 
 fn write_flac(samples: &[i16], out: &Path) -> Result<()> {

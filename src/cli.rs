@@ -149,7 +149,7 @@ pub struct RunArgs {
     /// Audio track to transcribe: a number as `sonisub tracks` lists them, or all. Repeatable, or comma separated.
     /// Each track is transcribed (and paid for) on its own; with several, the speakers are named by track. Silent
     /// tracks are not sent. Default: the file's default track, or the loudest other one if that is silent.
-    #[arg(long = "audio-track", value_name = "N|all", value_delimiter = ',', value_parser = Choice::parse, help_heading = "Audio tracks")]
+    #[arg(long = "audio-track", value_name = "N|all", value_delimiter = ',', value_parser = parse_track, help_heading = "Audio tracks")]
     pub audio_tracks: Vec<Choice>,
 
     /// Transcribe every channel of a stereo track on its own, like a track: for two microphones recorded as left and
@@ -227,7 +227,7 @@ pub struct SegArgs {
     pub speakers_every: bool,
 
     /// Speaker names instead of "Speaker N", comma separated in order of appearance: "Eugene,Sasha". Implies
-    /// --speakers (in .ass the names are also the speakers' styles).
+    /// --speakers. With several audio tracks they go in the order of the tracks (in .ass the names are also the speakers' styles).
     #[arg(long, value_delimiter = ',')]
     pub speaker_names: Vec<String>,
 
@@ -314,6 +314,27 @@ pub struct RenderArgs {
     pub seg: SegArgs,
 }
 
+/// What `--audio-track` takes: a number from 1, or `all`.
+fn parse_track(s: &str) -> Result<Choice, String> {
+    if s.eq_ignore_ascii_case("all") {
+        return Ok(Choice::All);
+    }
+    match s.parse() {
+        Ok(n) if n > 0 => Ok(Choice::Numbers(vec![n])),
+        _ => Err("a track number from 1, or all".into()),
+    }
+}
+
+/// Several `--audio-track` as one choice: `all` wins, none is the default track.
+fn track_choice(given: &[Choice]) -> Choice {
+    if given.contains(&Choice::All) {
+        return Choice::All;
+    }
+    let numbers = given.iter().filter_map(|c| if let Choice::Numbers(n) = c { Some(n) } else { None });
+    let numbers: Vec<usize> = numbers.flatten().copied().collect();
+    if numbers.is_empty() { Choice::Default } else { Choice::Numbers(numbers) }
+}
+
 impl RunArgs {
     /// Per-file options for [`job::process`].
     pub fn job_options(&self) -> job::Options {
@@ -324,7 +345,7 @@ impl RunArgs {
             context: self.context.clone(),
             diarization: !self.no_diarization,
             audio: self.audio,
-            audio_tracks: Choice::of(&self.audio_tracks),
+            audio_tracks: track_choice(&self.audio_tracks),
             split_channels: self.split_channels,
             keep_duplicates: self.keep_duplicates,
             temp_dir: self.temp_dir.clone(),
@@ -341,6 +362,22 @@ impl RunArgs {
             on_progress: None,
             // Ctrl+C sets the process-wide flag, which every token also obeys.
             cancel: Default::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_track_values_become_one_choice() {
+        let of = |v: &[&str]| track_choice(&v.iter().map(|s| parse_track(s).unwrap()).collect::<Vec<_>>());
+        assert_eq!(of(&[]), Choice::Default);
+        assert_eq!(of(&["2", "1"]), Choice::Numbers(vec![2, 1]));
+        assert_eq!(of(&["2", "ALL"]), Choice::All);
+        for bad in ["0", "-1", "x", ""] {
+            assert!(parse_track(bad).is_err(), "{bad:?}");
         }
     }
 }

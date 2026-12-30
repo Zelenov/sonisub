@@ -159,7 +159,7 @@ fn action(item: &Item, opts: &Options) -> (Action, usize) {
     if let Some(action) = free_action(item, opts) {
         return (action, 0);
     }
-    match job::wanted(&item.input, opts) {
+    match job::still_to_pay(&item.input, &item.output, opts) {
         Ok(Some(w)) => return (Action::Transcribe { audio_s: w.audio_s() }, w.sources.len()),
         Err(e) if e.is::<audio::NoAudio>() => return (Action::NoAudio, 0),
         Err(e) => return (Action::Impossible { reason: format!("{e:#}") }, 0),

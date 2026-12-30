@@ -107,7 +107,8 @@ fn run(args: &RunArgs) -> Result<ExitCode> {
     };
     // Several tracks cost several times the file's length: said also for a single file.
     if folder_mode || args.dry_run || totals.uploads > totals.transcribe {
-        eprint!("{}", plan_text(&plan, &totals, price, args.dry_run, &exists_label(&args.formats)));
+        let parts = if args.split_channels { "tracks or channels" } else { "tracks" };
+        eprint!("{}", plan_text(&plan, &totals, price, args.dry_run, &exists_label(&args.formats), parts));
     }
     if args.dry_run {
         return Ok(ExitCode::SUCCESS);
@@ -289,7 +290,7 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
             stats.no_audio += 1;
             (format!("– {name} — {reason}"), format!("NO AUDIO ({reason})"))
         }
-        Ok(Outcome::NoSpeech { marker, cached, uploaded_s, .. }) => {
+        Ok(Outcome::NoSpeech { marker, cached, uploaded_s, tracks }) => {
             stats.no_speech += 1;
             let note = match (marker, cached, uploaded_s) {
                 (_, true, _) => "checked before (--force to try again)".to_string(),
@@ -302,11 +303,14 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
                 }
                 (None, false, Some(_)) => "nothing recognised".to_string(),
             };
-            (format!("∅ {name} — no speech, {note}"), format!("NO SPEECH ({note})"))
+            let used = tracks_text(tracks);
+            (format!("∅ {name} — no speech, {note}{used}"), format!("NO SPEECH ({note}{used})"))
         }
         Err(e) if e.is::<Cancelled>() => {
             stats.cancelled += 1;
-            (format!("⏹ {name} — interrupted"), "INTERRUPTED".into())
+            // Which track it was in, when the ones before it are kept.
+            let at = if e.chain().len() > 1 { format!(": {e}") } else { String::new() };
+            (format!("⏹ {name} — interrupted{at}"), format!("INTERRUPTED{at}"))
         }
         Err(e) => {
             stats.failed += 1;
@@ -341,7 +345,15 @@ fn tracks_text(tracks: &[Used]) -> String {
 }
 
 /// What is about to happen, before anything is uploaded.
-fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: bool, exists: &str) -> String {
+/// `parts`: what a file's several transcriptions are made from, "tracks" or, split, "channels".
+fn plan_text(
+    plan: &[batch::Planned],
+    t: &Totals,
+    usd_per_hour: f64,
+    detailed: bool,
+    exists: &str,
+    parts: &str,
+) -> String {
     let mut out = String::new();
     if detailed {
         for p in plan {
@@ -360,7 +372,7 @@ fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: b
             };
             let note = match &p.action {
                 batch::Action::Impossible { reason } => format!(" — {reason}"),
-                _ if p.uploads > 1 => format!(" ({} audio tracks)", p.uploads),
+                _ if p.uploads > 1 => format!(" ({} audio {parts})", p.uploads),
                 _ => String::new(),
             };
             out.push_str(&format!("  {what} {name}{note}\n"));
@@ -370,13 +382,14 @@ fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: b
     if t.transcribe > 0 {
         let unknown =
             if t.unknown_length > 0 { format!(" + {} of unknown length", t.unknown_length) } else { String::new() };
-        let several = if t.uploads > t.transcribe {
-            format!(" in {} audio tracks (silent ones are not sent)", t.uploads)
+        // Which tracks are silent is only known once they are decoded.
+        let (at_most, several) = if t.uploads > t.transcribe {
+            ("up to ", format!(" in {} audio {parts} (silent ones are not sent)", t.uploads))
         } else {
-            String::new()
+            ("", String::new())
         };
         out.push_str(&format!(
-            "  {:>4}  to transcribe: {} audio{several}{unknown}, ≈ {} (at {}/h)\n",
+            "  {:>4}  to transcribe: {at_most}{} audio{several}{unknown}, ≈ {} (at {}/h)\n",
             t.transcribe,
             usage::fmt_minutes((t.audio_s * 1000.0) as u64),
             usage::fmt_usd(usd_per_hour * t.audio_s / 3600.0),
@@ -388,7 +401,7 @@ fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: b
         (t.from_transcript, "rebuilt from transcripts, free"),
         (t.cached_silent, "checked before, no speech"),
         (t.no_audio, "no audio track"),
-        (t.impossible, "cannot be done as asked (see the errors below, or -n)"),
+        (t.impossible, "cannot be done as asked"),
         (t.skip, &format!("{exists}, skipped (--force to redo)")),
     ] {
         if n > 0 {

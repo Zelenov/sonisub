@@ -9,14 +9,13 @@ use captions::Word;
 use captions::capt::Doc;
 use serde_json::{Value, json};
 
-use crate::soniox;
+use crate::soniox::{self, DUPLICATE};
 use crate::tracks::{Source, State, Used};
 
 /// Where a transcript says which tracks it is made of.
 const TRACKS: &str = "sonisub_tracks";
-/// Marks a token of the worse copy of a word heard twice; [`soniox::word_tokens`] leaves it out.
-pub(crate) const DUPLICATE: &str = "duplicate";
-/// The same word on two tracks: its times may differ by this much (microphones apart, recognition).
+/// A word two microphones heard starts at almost the same time on both; a quick answer that repeats the word
+/// ("Ready?" "Ready.") starts later than this.
 const SLACK_MS: u64 = 200;
 /// A silence longer than this ends an utterance.
 const PAUSE_MS: u64 = 2000;
@@ -44,6 +43,8 @@ struct Heard {
     tokens: Vec<Value>,
     /// The key words are compared by: lower case, without punctuation. Empty for a lone dash.
     key: String,
+    /// Goes on from the word before it without a space: text of a language that has none.
+    glued: bool,
     duplicate: bool,
     /// Its speaker's number in the merged transcript.
     voice: Option<usize>,
@@ -89,8 +90,10 @@ pub(crate) fn merge(parts: Vec<Part>) -> Value {
             }
         }
         // The word before it is another one now: a space tells them apart.
-        let first = w.tokens[0]["text"].as_str().unwrap_or_default().trim_start().to_string();
-        w.tokens[0]["text"] = json!(format!(" {first}"));
+        if !w.glued {
+            let first = w.tokens[0]["text"].as_str().unwrap_or_default().trim_start().to_string();
+            w.tokens[0]["text"] = json!(format!(" {first}"));
+        }
         tokens.append(&mut w.tokens);
     }
     let mut out = json!({"text": text, "tokens": tokens, TRACKS: record});
@@ -136,14 +139,27 @@ fn shift(transcript: &mut Value, ms: u64) {
 }
 
 fn heard(transcript: &Value) -> Vec<Heard> {
-    soniox::word_tokens(transcript)
-        .into_iter()
-        .map(|tokens| {
-            let word = Word::from(&soniox::spoken_word(&tokens));
+    let mut out = Vec::new();
+    for tokens in soniox::word_tokens(transcript) {
+        for (i, tokens) in tokens.chunk_by(|a, b| !breaks_between(a, b)).enumerate() {
+            let word = Word::from(&soniox::spoken_word(tokens));
             let key = word.text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-            Heard { word, key, tokens: tokens.into_iter().cloned().collect(), duplicate: false, voice: None }
-        })
-        .collect()
+            let tokens = tokens.iter().map(|t| (*t).clone()).collect();
+            out.push(Heard { word, key, glued: i > 0, tokens, duplicate: false, voice: None });
+        }
+    }
+    out
+}
+
+/// Whether a "word" of a language written without spaces (a whole speech, then) is cut between these tokens: at
+/// the end of a sentence or at a pause.
+fn breaks_between(a: &Value, b: &Value) -> bool {
+    let text = |t: &Value| t["text"].as_str().unwrap_or_default().trim().to_string();
+    // Letters without upper and lower case; a hesitation inside a Latin or Cyrillic word is no break.
+    let no_case = |s: &str| s.chars().any(|c| c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase());
+    let ms = |t: &Value, key: &str| t[key].as_u64().unwrap_or(0);
+    text(a).ends_with(['。', '！', '？'])
+        || no_case(&text(b)) && ms(b, "start_ms").saturating_sub(ms(a, "end_ms")) > BREATH_MS
 }
 
 /// For every word its utterance: one voice, up to the end of a sentence or a long silence.
@@ -169,8 +185,8 @@ fn pause(a: &Word, b: &Word) -> u64 {
     b.start.saturating_sub(a.end)
 }
 
-/// Marks the worse copy of speech that two tracks heard. Words match when they are the same and overlap in
-/// time. Which copy stays is decided for a whole utterance, by the mean confidence of its matching words, so a
+/// Marks the worse copy of speech that two tracks heard. Words match when they are the same and start
+/// together. Which copy stays is decided for a whole utterance, by the mean confidence of its matching words, so a
 /// sentence does not jump between two speakers. A word only one track heard always stays.
 fn mark_duplicates(tracks: &mut [(usize, Vec<Heard>)]) {
     for b in 1..tracks.len() {
@@ -207,14 +223,14 @@ fn matches(a: &[Heard], b: &[Heard]) -> Vec<(usize, usize)> {
         if x.duplicate || x.key.is_empty() {
             continue;
         }
-        while next < b.len() && b[next].word.end + SLACK_MS < x.word.start {
+        while next < b.len() && b[next].word.start + SLACK_MS < x.word.start {
             next += 1;
         }
         let best = b[next..]
             .iter()
             .enumerate()
-            .take_while(|(_, y)| y.word.start <= x.word.end + SLACK_MS)
-            .filter(|(_, y)| !y.duplicate && y.key == x.key && y.word.end + SLACK_MS >= x.word.start)
+            .take_while(|(_, y)| y.word.start <= x.word.start + SLACK_MS)
+            .filter(|(_, y)| !y.duplicate && y.key == x.key)
             .min_by_key(|(_, y)| y.word.start.abs_diff(x.word.start));
         if let Some((j, _)) = best {
             pairs.push((i, next + j));
@@ -399,6 +415,29 @@ mod tests {
         // One copy takes away one word, not all three.
         let once = transcript(&[("no", 360, 610, "1", 0.95)]);
         assert_eq!(soniox::words(&merge(vec![part(1, Some(a)), part(2, Some(once))])).len(), 3);
+    }
+
+    #[test]
+    fn a_quick_answer_with_the_same_word_is_no_copy() {
+        let a = transcript(&[("Ready?", 1000, 1400, "1", 0.9)]);
+        let b = transcript(&[("Ready.", 1580, 1950, "1", 0.5)]);
+        assert_eq!(read(&merge(vec![part(1, Some(a)), part(2, Some(b))])), "1:Ready? 2:Ready.");
+    }
+
+    #[test]
+    fn text_without_spaces_is_told_in_order_too() {
+        let zh = |words: &[(&str, u64, u64)]| {
+            let tokens: Vec<Value> = words
+                .iter()
+                .map(|(t, s, e)| json!({"text": t, "start_ms": s, "end_ms": e, "speaker": "1", "language": "zh"}))
+                .collect();
+            json!({"id": "t", "tokens": tokens})
+        };
+        let a = zh(&[("你", 0, 200), ("好", 200, 400), ("再", 10_000, 10_400), ("见。", 10_400, 10_800)]);
+        let b = zh(&[("喂", 3000, 3300)]);
+        assert_eq!(read(&merge(vec![part(1, Some(a.clone())), part(2, Some(b))])), "1:你好 2:喂 1:再见。");
+        // Nothing in between: together as Soniox gave it.
+        assert_eq!(read(&merge(vec![part(1, Some(a)), part(2, None)])), "1:你好再见。");
     }
 
     #[test]

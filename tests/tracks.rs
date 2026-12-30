@@ -136,6 +136,10 @@ fn both_decoders_list_the_same_tracks() {
         assert!(t.iter().all(|t| t.codec == "aac" && t.channels == Some(1)), "{backend:?} {t:?}");
         assert!(t[0].start_s < 0.05 && (t[1].start_s - 1.0).abs() < 0.05, "{backend:?} {t:?}");
         assert!((t[0].duration_s.unwrap() - 3.0).abs() < 0.1, "{backend:?} {t:?}");
+        let mkv = tracks::list(&common::fixture("two-tracks.mkv"), backend).unwrap();
+        let got: Vec<_> = mkv.iter().map(|t| (t.number, t.language.as_deref().unwrap(), t.default)).collect();
+        assert_eq!(got, [(1, "eng", true), (2, "rus", false)], "{backend:?}");
+        assert!(mkv.iter().all(|t| (t.duration_s.unwrap() - 3.0).abs() < 0.2), "{backend:?} {mkv:?}");
         assert!(tracks::list(&common::fixture("noaudio.mp4"), backend).unwrap().is_empty());
     }
 }
@@ -222,6 +226,12 @@ fn a_silent_default_track_gives_way_to_the_loudest_one() {
     assert_eq!(used(&out), [("Track 1".to_string(), "silent"), sent("Track 3")]);
     assert_eq!((jobs(&mock), out.uploads()), (1, 1));
     assert!(d.read("clip.srt").contains("Hello Bob."));
+    // Also when channels are split.
+    let d = Dir::new();
+    let mock2 = soniox(vec![Some(anna())]);
+    let split = Options { split_channels: true, ..d.options(Choice::Default) };
+    let out = d.run("silent-stereo-default.mp4", &split, &mock2).unwrap();
+    assert_eq!(used(&out), [("Track 1".to_string(), "silent"), sent("Track 2")]);
     // Asked for by number, a silent track stays a silent track.
     let d = Dir::new();
     let out = d.run("silent-default.mp4", &d.options(Choice::Numbers(vec![1])), &mock).unwrap();
@@ -301,10 +311,16 @@ fn a_track_already_paid_for_is_not_sent_again_after_a_failure() {
     let d = Dir::new();
     let opts = d.options(Choice::All);
     let failing = soniox(vec![Some(anna()), None]);
-    d.run("two-tracks.mp4", &opts, &failing).unwrap_err();
+    let err = format!("{:#}", d.run("two-tracks.mp4", &opts, &failing).unwrap_err());
+    assert!(err.starts_with("Track 2 (Bob lav) (the tracks finished before it are kept"), "{err}");
     assert!(d.path("clip.soniox.partial.json").exists() && !d.path("clip.soniox.json").exists());
     assert!(!d.read("clip.soniox.partial.json").contains("key"));
     assert_eq!(std::fs::read_dir(d.path("tmp")).unwrap().count(), 0, "temp audio left");
+
+    // The plan counts only what is still to pay.
+    let left = batch::plan(&[item(&d, "two-tracks.mp4")], &opts).remove(0);
+    assert_eq!(left.uploads, 1);
+    assert!(matches!(left.action, Action::Transcribe { audio_s: Some(s) } if (s - 2.0).abs() < 0.2), "{left:?}");
 
     // With other settings the finished track is not the one wanted.
     let other = Options { languages: vec!["de".into()], ..opts.clone() };
@@ -369,4 +385,76 @@ fn a_track_the_file_does_not_have_is_an_error_before_anything_is_sent() {
     assert!(mock.calls().is_empty());
     let out = d.run("noaudio.mp4", &d.options(Choice::All), &mock).unwrap();
     assert!(matches!(out, Outcome::NoAudio { .. }), "{out:?}");
+}
+
+#[test]
+fn a_matroska_track_that_starts_later_is_in_its_place_with_every_decoder() {
+    for backend in backends().into_iter().chain([Backend::Auto]) {
+        let d = Dir::new();
+        let opts = Options { audio: backend, ..d.options(Choice::All) };
+        d.run("two-tracks.mkv", &opts, &soniox(vec![Some(anna()), Some(bob())])).unwrap();
+        let srt = d.read("clip.srt");
+        assert!(srt.contains("00:00:00,100 --> ") && srt.contains("00:00:01,9") || srt.contains("00:00:02,0"), "{srt}");
+        let names = d.read("clip.capt");
+        // The built-in decoder alone does not know a Matroska track's name.
+        let bob =
+            if backends().len() < 2 || backend == Backend::Native { "Track 2 (rus)" } else { "Track 2 (Bob lav)" };
+        assert!(names.contains(bob), "{backend:?} {names}");
+    }
+}
+
+/// `silent-default.mp4` with a second track of a codec nobody knows, like the iPhone's spatial audio.
+fn with_unknown_codec(d: &Dir) -> PathBuf {
+    let mut bytes = std::fs::read(common::fixture("silent-default.mp4")).unwrap();
+    let at: Vec<usize> = (0..bytes.len() - 8).filter(|i| &bytes[*i..*i + 4] == b"stsd").collect();
+    assert_eq!(at.len(), 3);
+    // stsd, version, count, size of the entry, its codec.
+    let codec = at[1] + 16;
+    assert_eq!(&bytes[codec..codec + 4], b"mp4a");
+    bytes[codec..codec + 4].copy_from_slice(b"xxxx");
+    let path = d.path("phone.mp4");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_track_nobody_can_decode_is_left_out_of_all_and_is_an_error_by_number() {
+    let d = Dir::new();
+    let input = with_unknown_codec(&d);
+    let mock = soniox(vec![Some(anna())]);
+    let client = Client::new(&mock.url, "key").unwrap();
+    let run = |c| job::process(&input, &d.path("clip.srt"), &d.options(c), Some(&client));
+
+    let listed = tracks::measure(&input, Backend::Native, &ProgressBar::hidden(), &CancelToken::new()).unwrap();
+    assert_eq!(
+        listed.iter().map(|t| (t.number, t.level.is_some())).collect::<Vec<_>>(),
+        [(1, true), (2, false), (3, true)]
+    );
+    assert_eq!(listed[1].codec, "xxxx");
+
+    for numbers in [vec![2], vec![2, 3]] {
+        let err = format!("{:#}", run(Choice::Numbers(numbers)).unwrap_err());
+        assert!(err.starts_with("Track 2: "), "{err}");
+    }
+    assert_eq!(jobs(&mock), 0, "nothing is paid for");
+
+    let out = run(Choice::All).unwrap();
+    let expect = [("Track 1".to_string(), "silent"), ("Track 2".to_string(), "unreadable"), sent("Track 3")];
+    assert_eq!(used(&out), expect);
+    assert!(d.read("clip.capt").contains("name:\"Track 3\" track:3"));
+}
+
+#[test]
+fn a_paid_track_waits_until_a_transcript_has_it() {
+    let d = Dir::new();
+    let all = d.options(Choice::All);
+    d.run("two-tracks.mp4", &all, &soniox(vec![Some(anna()), None])).unwrap_err();
+    // The missing one alone: the finished one is not in this transcript, so it stays.
+    d.run("two-tracks.mp4", &d.options(Choice::Numbers(vec![2])), &soniox(vec![Some(bob())])).unwrap();
+    assert!(d.path("clip.soniox.partial.json").exists());
+    let mock = soniox(vec![]);
+    let out = d.run("two-tracks.mp4", &Options { force: true, ..all }, &mock).unwrap();
+    assert_eq!((jobs(&mock), out.uploads(), out.uploaded_s()), (0, 0, None));
+    assert!(d.read("clip.srt").contains("Hello Bob.") && d.read("clip.srt").contains("Hi Anna."));
+    assert!(!d.path("clip.soniox.partial.json").exists());
 }

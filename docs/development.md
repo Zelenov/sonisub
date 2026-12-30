@@ -29,7 +29,7 @@ cargo test --test live -- --ignored   # real Soniox round trip (needs SONIOX_API
 `tests/fixtures` is real Soniox output, made with Soniox TTS by `scripts/make-fixture.sh`:
 `dialog` (English voices plus a Russian and a Spanish line), `punctuation` (dense punctuation, abbreviations,
 numbers, a sentence without commas), `nospeech` (noise and music: Soniox's empty transcript), plus `noaudio.mp4`
-and `silence.m4a`, and the files with several tracks (`two-tracks.mp4`, `silent-default.mp4`, `dual-mono.m4a`,
+and `silence.m4a`, and the files with several tracks (`two-tracks.mp4` and `.mkv`, `silent-default.mp4`, `dual-mono.m4a`,
 made by `scripts/make-track-fixtures.sh`). Each of the first three has the video, the transcript and expected subtitles for the default, `-u` and `-s`
 layouts, and `dialog`/`punctuation` the expected Premiere transcript. `dialog.capt` and the hand-written
 `marks.capt` have every other output; `BLESS=1 cargo test --test outputs` rewrites those. Review the diff before

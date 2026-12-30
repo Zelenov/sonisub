@@ -426,7 +426,10 @@ fn several_tracks_show_their_cost_first_and_what_was_done_with_them() {
     };
     let (ok, err) = run("two-tracks.mp4", &["--audio-track", "2,1"]);
     assert!(ok, "{err}");
-    assert!(err.contains("1  to transcribe: 0:05 audio in 2 audio tracks (silent ones are not sent), ≈ $"), "{err}");
+    assert!(
+        err.contains("1  to transcribe: up to 0:05 audio in 2 audio tracks (silent ones are not sent), ≈ $"),
+        "{err}"
+    );
     assert!(err.contains("; used Track 1 (Anna lav), Track 2 (Bob lav)"), "{err}");
     let (ok, err) = run("silent-default.mp4", &["--audio", "native"]);
     assert!(ok && err.contains("; Track 1 is silent, used Track 3"), "{err}");

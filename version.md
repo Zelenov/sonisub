@@ -4,10 +4,10 @@
 - Speech that two microphones heard is kept once, from the surer one (`--keep-duplicates` keeps both).
 - `--split-channels` transcribes the channels of a stereo track on their own.
 - CAPT files say which track a speaker came from (`track:2`, `channel:1`).
-- Library: `job::Options::{audio_tracks, split_channels, keep_duplicates}`, the module `tracks` (`list`, `measure`, `Choice`), `Outcome::uploads()`, `Progress::track`.
+- Library: `job::Options::{audio_tracks, split_channels, keep_duplicates}`, the module `tracks` (`list`, `measure`, `Choice`, `Used`), `Outcome::uploads()`, `Progress::track`.
 
 ## Changed
-- A file whose default audio track is silent is no longer "no speech" when another track has sound: the loudest one is transcribed, and the result line says so.
+- A file whose default audio track is silent is no longer "no speech" when another track has sound: the loudest one is transcribed, and the result line says so. A file an earlier version marked as silent needs `--force` once.
 - The decoder's "skipped 4 bytes of junk" warning is no longer printed.
 - Library, for callers: `Options` has three new fields (nothing to do with `..Options::default()`); `Outcome::Written` and `Outcome::NoSpeech` have a new field `tracks` (a pattern needs `..`); `batch::Action` has a new variant `Impossible`, `Planned` a field `uploads`, `Totals` the fields `uploads` and `impossible`. While several tracks are transcribed, `Progress::stage` goes from downloading back to uploading for each; `overall` still only goes up.
 

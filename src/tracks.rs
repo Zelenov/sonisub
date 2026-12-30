@@ -27,7 +27,8 @@ pub struct Track {
     pub title: Option<String>,
     /// Length in seconds, when the header has it.
     pub duration_s: Option<f64>,
-    /// How many seconds after the start of the file the track begins.
+    /// How many seconds after the start of the file the track begins, as the header has it. A chosen track's
+    /// words are moved by it; without a choice the times count from the start of the default track.
     pub start_s: f64,
     /// Transcribed when nothing else is asked for.
     pub default: bool,
@@ -75,7 +76,10 @@ pub fn measure(input: &Path, backend: Backend, pb: &ProgressBar, cancel: &Cancel
     let levels = audio::extract_sources(input, &tracks, &sources, None, backend, pb, cancel)?;
     for (t, l) in tracks.iter_mut().zip(levels) {
         t.level = match l {
-            Ok(a) => Some(a.level),
+            Ok(a) => {
+                t.duration_s = t.duration_s.or(Some(a.audio.duration_s));
+                Some(a.level)
+            }
             Err(e) if e.is::<audio::NoAudio>() => Some(Level::SILENT),
             Err(e) => {
                 log::info!("{}: track {} cannot be decoded ({e:#})", input.display(), t.number);
@@ -97,32 +101,6 @@ pub enum Choice {
     All,
     /// These tracks, numbered from 1.
     Numbers(Vec<usize>),
-}
-
-impl Choice {
-    /// What `--audio-track` takes: a number from 1, or `all`.
-    pub fn parse(s: &str) -> Result<Self, String> {
-        if s.eq_ignore_ascii_case("all") {
-            return Ok(Self::All);
-        }
-        match s.parse() {
-            Ok(n) if n > 0 => Ok(Self::Numbers(vec![n])),
-            _ => Err("a track number from 1, or all".into()),
-        }
-    }
-
-    /// Several of [`Choice::parse`] as one: `all` wins, no value is the default.
-    pub fn of(given: &[Self]) -> Self {
-        let mut numbers = Vec::new();
-        for c in given {
-            match c {
-                Self::All => return Self::All,
-                Self::Numbers(n) => numbers.extend_from_slice(n),
-                Self::Default => {}
-            }
-        }
-        if numbers.is_empty() { Self::Default } else { Self::Numbers(numbers) }
-    }
 }
 
 /// What one transcription is made from: a track, or one channel of it.
@@ -172,7 +150,7 @@ impl Source {
 
 /// What `choice` means for a file with these `tracks`, in the order of the file. With `split_channels` every
 /// channel of a track with more than one is a source of its own. An error names a track the file does not have.
-pub fn sources(tracks: &[Track], choice: &Choice, split_channels: bool) -> Result<Vec<Source>> {
+pub(crate) fn sources(tracks: &[Track], choice: &Choice, split_channels: bool) -> Result<Vec<Source>> {
     let numbers = match choice {
         Choice::All => tracks.iter().map(|t| t.number).collect(),
         Choice::Default => tracks.iter().filter(|t| t.default).take(1).map(|t| t.number).collect(),
@@ -191,6 +169,9 @@ pub fn sources(tracks: &[Track], choice: &Choice, split_channels: bool) -> Resul
     };
     let mut out = Vec::new();
     for t in numbers.iter().filter_map(|n| tracks.iter().find(|t| t.number == *n)) {
+        if split_channels && t.channels.is_none() && *choice != Choice::All {
+            bail!("the channels of audio track {} cannot be split: their number is not known", t.number);
+        }
         match t.channels {
             Some(c) if split_channels && c > 1 => {
                 out.extend((1..=c).map(|c| Source { track: t.number, channel: Some(c) }));
@@ -206,6 +187,7 @@ pub fn sources(tracks: &[Track], choice: &Choice, split_channels: bool) -> Resul
 
 /// What became of one [`Source`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Used {
     pub source: Source,
     /// "Track 2 (Anna lav)".
@@ -262,16 +244,5 @@ mod tests {
         assert_eq!(name(2, None), "Track 2 (Anna lav)");
         assert_eq!(name(2, Some(1)), "Track 2 left (Anna lav)");
         assert_eq!(name(3, Some(1)), "Track 3 channel 1 (rus)");
-    }
-
-    #[test]
-    fn the_command_line_values_become_one_choice() {
-        let of = |v: &[&str]| Choice::of(&v.iter().map(|s| Choice::parse(s).unwrap()).collect::<Vec<_>>());
-        assert_eq!(of(&[]), Choice::Default);
-        assert_eq!(of(&["2", "1"]), Choice::Numbers(vec![2, 1]));
-        assert_eq!(of(&["2", "ALL"]), Choice::All);
-        for bad in ["0", "-1", "x", ""] {
-            assert!(Choice::parse(bad).is_err(), "{bad:?}");
-        }
     }
 }
