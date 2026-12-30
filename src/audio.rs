@@ -9,7 +9,6 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use indicatif::ProgressBar;
-use serde_json::Value;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -18,7 +17,6 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
 use crate::cancel::{CancelToken, Cancelled};
-use crate::mp4;
 use crate::tracks::{Source, Track};
 
 pub const RATE: u32 = 16_000;
@@ -41,6 +39,17 @@ pub struct Extracted {
     pub duration_s: f64,
     /// Peak level 0..1, when known (built-in decoder only).
     pub peak: Option<f32>,
+}
+
+impl Extracted {
+    /// Digital silence, as far as it was measured.
+    fn quiet(peak: f32) -> bool {
+        peak < SILENCE_PEAK
+    }
+
+    pub(crate) fn is_silent(&self) -> bool {
+        self.peak.is_some_and(Self::quiet)
+    }
 }
 
 /// The input has nothing to transcribe: no audio track, or a track without samples.
@@ -75,7 +84,7 @@ impl Level {
 
     /// Digital silence: such a track is not sent to Soniox.
     pub fn is_silent(self) -> bool {
-        self.peak < SILENCE_PEAK
+        Extracted::quiet(self.peak)
     }
 
     /// The mean loudness in dBFS (0 is the loudest there is, speech is about -30 to -15).
@@ -93,7 +102,7 @@ pub enum Probe {
 }
 
 /// The container, its header read.
-fn open(input: &Path) -> Result<Box<dyn FormatReader>> {
+pub(crate) fn open(input: &Path) -> Result<Box<dyn FormatReader>> {
     let file = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -333,139 +342,6 @@ fn decode(
     Ok(results.into_iter().map(|r| r.expect("every target has a result")).collect())
 }
 
-/// The tracks of a file, for [`crate::tracks::list`].
-pub(crate) fn list_tracks(input: &Path, backend: Backend) -> Result<Vec<Track>> {
-    let probe = || {
-        let exe = which::which("ffmpeg").map_err(|_| anyhow!("ffmpeg not found on PATH"))?;
-        ffprobe_tracks(&exe, input)
-    };
-    match backend {
-        Backend::Native => native_tracks(input),
-        Backend::Ffmpeg => probe(),
-        Backend::Auto => match native_tracks(input) {
-            Ok(mut tracks) => {
-                // An MP4's header is read in full. What the built-in decoder does not tell about other files
-                // (names, lengths, starts, tracks of an unknown codec) ffprobe does, if there is one.
-                let mp4 = mp4::audio_tracks(input).is_some();
-                if mp4 && tracks.iter().all(|t| t.channels.is_some()) {
-                    return Ok(tracks);
-                }
-                let Ok(more) = probe() else { return Ok(tracks) };
-                if more.len() != tracks.len() {
-                    // The numbers must be ffmpeg's, so ffmpeg reads the file.
-                    return Ok(if mp4 { tracks } else { more });
-                }
-                for (t, m) in tracks.iter_mut().zip(more) {
-                    t.channels = t.channels.or(m.channels);
-                    if !mp4 {
-                        (t.title, t.start_s) = (m.title, m.start_s);
-                        t.duration_s = m.duration_s.or(t.duration_s);
-                    }
-                }
-                Ok(tracks)
-            }
-            Err(e) if !input.is_file() || which::which("ffmpeg").is_err() => Err(e),
-            Err(_) => probe(),
-        },
-    }
-}
-
-fn native_tracks(input: &Path) -> Result<Vec<Track>> {
-    let format = open(input)?;
-    let default = format.default_track(TrackType::Audio).map(|t| t.id);
-    let whole = format.media_info();
-    let whole_s = whole.time_base.zip(whole.duration).and_then(|(b, d)| b.calc_duration(d)).map(|t| t.as_secs_f64());
-    let known = |id: u32| {
-        let t = format.tracks().iter().find(|t| t.id == id)?;
-        Some((t, t.codec_params.as_ref().and_then(|p| p.audio())?))
-    };
-    let fill = |out: &mut Track, id: u32| {
-        out.id = Some(id);
-        out.default = default == Some(id);
-        let Some((t, params)) = known(id) else { return };
-        if let Some(d) = symphonia::default::get_codecs().get_audio_decoder(params.codec) {
-            out.codec = d.codec.info.short_name.to_string();
-        }
-        out.channels = params.channels.as_ref().map(|c| c.count()).filter(|c| *c > 0);
-        out.duration_s = t.num_frames.zip(params.sample_rate).map(|(n, r)| n as f64 / f64::from(r)).or(out.duration_s);
-    };
-    // An MP4's header lists every audio track, so the numbers are ffmpeg's also when one has a codec
-    // the built-in decoder does not know.
-    if let Some(found) = mp4::audio_tracks(input).filter(|t| !t.is_empty()) {
-        return Ok(found
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let mut t = Track::new(i + 1, m.codec);
-                (t.language, t.title, t.duration_s, t.start_s) = (m.language, m.title, m.duration_s, m.start_s);
-                fill(&mut t, m.id);
-                t
-            })
-            .collect());
-    }
-    Ok(format
-        .tracks()
-        .iter()
-        .filter(|t| t.codec_params.as_ref().is_some_and(|p| p.audio().is_some()))
-        .enumerate()
-        .map(|(i, t)| {
-            let mut out = Track::new(i + 1, "?".into());
-            out.language = t.language.clone().filter(|l| l != "und");
-            out.duration_s = whole_s;
-            fill(&mut out, t.id);
-            out
-        })
-        .collect())
-}
-
-/// The tracks as `ffprobe`, next to `ffmpeg`, tells them.
-fn ffprobe_tracks(ffmpeg: &Path, input: &Path) -> Result<Vec<Track>> {
-    let out = command(&ffprobe(ffmpeg))
-        .args(["-v", "error", "-select_streams", "a", "-of", "json", "-show_entries"])
-        .arg(
-            "stream=codec_name,codec_tag_string,channels,start_time,duration:stream_tags=language,title:\
-             stream_disposition=default:format=start_time,duration",
-        )
-        .arg(input)
-        .output()
-        .context("cannot start ffprobe")?;
-    if !out.status.success() {
-        bail!("ffprobe: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("ffprobe's answer")?;
-    let secs = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite());
-    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let file_start = secs(&v["format"]["start_time"]).unwrap_or(0.0);
-    let mut tracks: Vec<Track> = Vec::new();
-    // ffmpeg's own pick: a track marked default, then the most channels, then the first.
-    let mut best: Option<(bool, usize)> = None;
-    let mut default = 0;
-    for (i, s) in v["streams"].as_array().into_iter().flatten().enumerate() {
-        let codec = text(&s["codec_name"]).or_else(|| text(&s["codec_tag_string"])).unwrap_or_else(|| "?".into());
-        let mut t = Track::new(i + 1, codec);
-        t.channels = s["channels"].as_u64().and_then(|c| usize::try_from(c).ok()).filter(|c| *c > 0);
-        t.language = text(&s["tags"]["language"]).filter(|l| l != "und");
-        t.title = text(&s["tags"]["title"]);
-        t.duration_s = secs(&s["duration"]).or_else(|| secs(&v["format"]["duration"]));
-        t.start_s = secs(&s["start_time"]).map_or(0.0, |s| (s - file_start).max(0.0));
-        let score = (s["disposition"]["default"].as_u64() == Some(1), t.channels.unwrap_or(0));
-        if best.is_none_or(|b| score > b) {
-            (best, default) = (Some(score), i);
-        }
-        tracks.push(t);
-    }
-    if let Some(t) = tracks.get_mut(default) {
-        t.default = true;
-    }
-    // Older ffmpeg versions do not tell the name of an MP4's track.
-    if let Some(names) = mp4::audio_tracks(input).filter(|n| n.len() == tracks.len()) {
-        for (t, n) in tracks.iter_mut().zip(names) {
-            t.title = t.title.take().or(n.title);
-        }
-    }
-    Ok(tracks)
-}
-
 /// The audio of one [`Source`].
 pub(crate) struct SourceAudio {
     /// `path` is empty when only the level was wanted.
@@ -648,7 +524,7 @@ fn run_ffmpeg(
     Ok(Extracted { path: out.to_path_buf(), duration_s: duration.unwrap_or(last_ms as f64 / 1000.0), peak: None })
 }
 
-fn ffprobe(ffmpeg: &Path) -> PathBuf {
+pub(crate) fn ffprobe(ffmpeg: &Path) -> PathBuf {
     ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })
 }
 
@@ -663,7 +539,7 @@ fn probe_duration(ffmpeg: &Path, input: &Path) -> Option<f64> {
 
 /// A console program started without a console window of its own: a GUI app using this crate
 /// would otherwise flash one per file on Windows.
-fn command(exe: &Path) -> Command {
+pub(crate) fn command(exe: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(exe);
     #[cfg(windows)]

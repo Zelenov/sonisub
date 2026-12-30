@@ -268,7 +268,9 @@ fn in_order(tracks: Vec<(usize, Vec<Heard>)>) -> Vec<Heard> {
         let mut phrase: Vec<Heard> = Vec::new();
         for w in words {
             if let (Some(first), Some(last)) = (phrase.first(), phrase.last())
+                // A hidden copy must not decide where the words after it go.
                 && (last.voice != w.voice
+                    || last.duplicate != w.duplicate
                     || last.word.text.ends_with(|c: char| !c.is_alphanumeric())
                     || pause(&last.word, &w.word) > BREATH_MS
                     || w.word.end.saturating_sub(first.word.start) > PHRASE_MS)
@@ -304,11 +306,12 @@ pub(crate) fn keep_duplicates(transcript: &mut Value) {
 }
 
 /// Puts the tracks into the header of `doc`, made from `transcript`: every speaker line gets `track:2` (and
-/// `channel:1`), and a name when there are several tracks.
-pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value) {
+/// `channel:1`), and a name when there are several tracks: the first of `names` for the first track chosen (also a
+/// silent one) and so on, whoever and however many are heard on it, else the track's own.
+pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value, names: &[String]) {
     let record = transcript[TRACKS].as_array().map(Vec::as_slice).unwrap_or_default();
     let several = record.len() > 1;
-    for entry in record {
+    for (i, entry) in record.iter().enumerate() {
         let Some(source) = Source::from_json(entry) else { continue };
         let place = |id: &str| entry["speakers"].as_array()?.iter().position(|s| s.as_str() == Some(id));
         // Only voices that say something: a track with one of them is that person.
@@ -316,7 +319,8 @@ pub(crate) fn name_tracks(doc: &mut Doc, transcript: &Value) {
         for s in &mut doc.speakers {
             if several {
                 let Some(voice) = place(&s.id) else { continue };
-                let name = entry["name"].as_str().unwrap_or("Track");
+                let given = names.get(i).map(|n| n.trim()).filter(|n| !n.is_empty());
+                let name = given.or(entry["name"].as_str()).unwrap_or("Track");
                 s.name = Some(if voices > 1 { format!("{name} - speaker {}", voice + 1) } else { name.to_string() });
             }
             s.other.push(("track".into(), vec![source.track.to_string()]));
@@ -362,7 +366,7 @@ mod tests {
 
     fn names(t: &Value) -> Vec<String> {
         let mut doc = soniox::capt(t);
-        name_tracks(&mut doc, t);
+        name_tracks(&mut doc, t, &[]);
         doc.speakers.iter().map(|s| format!("{} {}", s.id, s.name.as_deref().unwrap_or("-"))).collect()
     }
 
@@ -418,6 +422,16 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_copy_does_not_pull_an_answer_before_the_question() {
+        let bob = [("what", 1020, 1200, "1", 0.9), ("do", 1220, 1300, "1", 0.9), ("you think", 1320, 1800, "1", 0.9)];
+        let bleed = [("what", 1000, 1190, "1", 0.4), ("do", 1200, 1290, "1", 0.4), ("you think", 1300, 1790, "1", 0.4)];
+        let anna = [&bleed[..], &[("I agree.", 1880, 2300, "1", 0.9)]].concat();
+        let t = merge(vec![part(1, Some(transcript(&anna))), part(2, Some(transcript(&bob)))]);
+        assert_eq!(read(&t), "2:what 2:do 2:you think 1:I agree.");
+        assert_eq!(t["text"], "what do you think I agree.");
+    }
+
+    #[test]
     fn a_quick_answer_with_the_same_word_is_no_copy() {
         let a = transcript(&[("Ready?", 1000, 1400, "1", 0.9)]);
         let b = transcript(&[("Ready.", 1580, 1950, "1", 0.5)]);
@@ -447,7 +461,12 @@ mod tests {
         let t = merge(vec![part(1, Some(a)), part(3, Some(b))]);
         assert_eq!(names(&t), ["1 Track 1 - speaker 1", "2 Track 1 - speaker 2", "3 Track 3"]);
         let mut doc = soniox::capt(&t);
-        name_tracks(&mut doc, &t);
+        // A stray voice on the first track does not take the second one's name.
+        name_tracks(&mut doc, &t, &["Anna".into(), "Bob".into()]);
+        let given: Vec<_> = doc.speakers.iter().map(|s| s.name.clone().unwrap()).collect();
+        assert_eq!(given, ["Anna - speaker 1", "Anna - speaker 2", "Bob"]);
+        let mut doc = soniox::capt(&t);
+        name_tracks(&mut doc, &t, &[]);
         let text = doc.write();
         assert!(text.contains("speaker:3 name:\"Track 3\" track:3"), "{text}");
         assert_eq!(Doc::parse(&text).unwrap().write(), text, "a render keeps the tracks");

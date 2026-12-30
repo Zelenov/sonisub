@@ -119,18 +119,19 @@ clip.MP4
   3  aac  2 ch  -    12:04  silent
 ```
 
-`--audio-track 2` transcribes that track, `--audio-track 1,2` or `--audio-track all` several into one transcript. The
-speakers are then named by track ("Track 1 (Anna lav)"; with two voices on it, "Track 1 (Anna lav) - speaker 2") and
-`--speaker-names Anna,Bob` replaces the names, in the order of the tracks, whoever speaks first (sonisub reads a track's name from MP4 and MOV itself, from other files with
-`ffmpeg`). Each track is sent and paid for on its own, so the plan with the cost comes
-first; silent tracks are not sent. If one track fails, the finished ones wait in `clip.soniox.partial.json` for the
-next run.
+`--audio-track 2` transcribes that track, `--audio-track 1,2` or `--audio-track all` several into one transcript,
+the speakers named by track ("Track 1 (Anna lav)"; with two voices on it, "Track 1 (Anna lav) - speaker 2").
 
+- `--speaker-names Anna,Bob` names the tracks: the first name is the first track's (silent ones count), whoever
+  speaks first and however many voices are on it.
+- Each track is sent and paid for on its own, so the plan with the cost comes first; silent tracks are not sent. If
+  one track fails, the finished ones wait in `clip.soniox.partial.json` for the next run, which does not pay for them again.
 - Speech that two microphones heard is kept once, from the track where it was recognised with more confidence;
   `--keep-duplicates` keeps both. Words the second microphone misheard are not the same words, so they stay.
 - `--split-channels` treats the channels of a stereo track like tracks: for two microphones recorded left and right.
 - A CAPT file keeps where each speaker came from (`speaker:2 name:"Track 2 (Bob lav)" track:2`), also through
   `sonisub render`.
+- sonisub reads the names of tracks from MP4 and MOV files itself; for other files it needs `ffmpeg`.
 - A saved `clip.soniox.json` of other tracks than you ask for is not used: `--force` transcribes again.
 
 ## Premiere Pro transcript

@@ -232,6 +232,10 @@ fn a_silent_default_track_gives_way_to_the_loudest_one() {
     let split = Options { split_channels: true, ..d.options(Choice::Default) };
     let out = d.run("silent-stereo-default.mp4", &split, &mock2).unwrap();
     assert_eq!(used(&out), [("Track 1".to_string(), "silent"), sent("Track 2")]);
+    // The same command for another format takes that transcript.
+    let vtt = Options { formats: vec![Format::Vtt], ..split };
+    let out = d.run("silent-stereo-default.mp4", &vtt, &mock2).unwrap();
+    assert!(matches!(out, Outcome::Written { cached: true, .. }), "{out:?}");
     // Asked for by number, a silent track stays a silent track.
     let d = Dir::new();
     let out = d.run("silent-default.mp4", &d.options(Choice::Numbers(vec![1])), &mock).unwrap();
@@ -322,6 +326,13 @@ fn a_track_already_paid_for_is_not_sent_again_after_a_failure() {
     assert_eq!(left.uploads, 1);
     assert!(matches!(left.action, Action::Transcribe { audio_s: Some(s) } if (s - 2.0).abs() < 0.2), "{left:?}");
 
+    // Also with --no-json, which the plan must not promise otherwise.
+    let no_json = Options { keep_json: false, ..opts.clone() };
+    assert_eq!(batch::plan(&[item(&d, "two-tracks.mp4")], &no_json)[0].uploads, 1);
+    let mock = soniox(vec![None]);
+    d.run("two-tracks.mp4", &no_json, &mock).unwrap_err();
+    assert_eq!(jobs(&mock), 1, "only the second track is tried");
+
     // With other settings the finished track is not the one wanted.
     let other = Options { languages: vec!["de".into()], ..opts.clone() };
     let mock = soniox(vec![None]);
@@ -341,9 +352,14 @@ fn a_track_already_paid_for_is_not_sent_again_after_a_failure() {
 fn a_saved_transcript_of_another_track_is_not_passed_off_as_the_one_asked_for() {
     let d = Dir::new();
     d.run("two-tracks.mp4", &d.options(Choice::Default), &soniox(vec![Some(anna())])).unwrap();
-    std::fs::remove_file(d.path("clip.srt")).unwrap();
     let mock = soniox(vec![Some(bob())]);
     let opts = d.options(Choice::Numbers(vec![2]));
+    // Also while the subtitles exist: they are of track 1, so this is not "done already".
+    let err = format!("{:#}", d.run("two-tracks.mp4", &opts, &mock).unwrap_err());
+    assert!(err.contains("audio track 1"), "{err}");
+    let planned = &batch::plan(&[item(&d, "two-tracks.mp4")], &opts)[0];
+    assert!(matches!(&planned.action, Action::Impossible { .. }), "{planned:?}");
+    std::fs::remove_file(d.path("clip.srt")).unwrap();
     let err = format!("{:#}", d.run("two-tracks.mp4", &opts, &mock).unwrap_err());
     assert!(err.contains("audio track 1") && err.contains("--force"), "{err}");
     assert_eq!(jobs(&mock), 0);
@@ -394,7 +410,10 @@ fn a_matroska_track_that_starts_later_is_in_its_place_with_every_decoder() {
         let opts = Options { audio: backend, ..d.options(Choice::All) };
         d.run("two-tracks.mkv", &opts, &soniox(vec![Some(anna()), Some(bob())])).unwrap();
         let srt = d.read("clip.srt");
-        assert!(srt.contains("00:00:00,100 --> ") && srt.contains("00:00:01,9") || srt.contains("00:00:02,0"), "{srt}");
+        assert!(
+            srt.contains("00:00:00,100 --> ") && (srt.contains("00:00:01,9") || srt.contains("00:00:02,0")),
+            "{srt}"
+        );
         let names = d.read("clip.capt");
         // The built-in decoder alone does not know a Matroska track's name.
         let bob =

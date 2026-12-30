@@ -1,6 +1,7 @@
 //! Everything that happens to one input file: media -> audio -> Soniox -> .srt (and other formats), and cleanup.
 //! Knows nothing about batches, log files or the command line.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -261,6 +262,7 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
     }
     let targets = missing_outputs(output, &opts.formats, opts.force);
     if targets.is_empty() {
+        check_existing_tracks(input, output, opts)?;
         return Ok(Outcome::Skipped { files: opts.formats.iter().map(|f| f.path(output)).collect() });
     }
 
@@ -280,7 +282,7 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
             Err(e) => return Ok(Outcome::NoAudio { reason: e.downcast::<audio::NoAudio>()?.0 }),
         };
         let client = client.ok_or_else(soniox::missing_key)?;
-        match transcribe_with(input, opts, client, &rep, sources, opts.keep_json.then_some(partial.as_path())) {
+        match transcribe_with(input, opts, client, &rep, sources, Some(partial.as_path())) {
             Ok(Transcribed { transcript: Some(t), sent_s, tracks }) => Origin::Api(t, sent_s, tracks),
             Ok(Transcribed { transcript: None, tracks, .. }) => {
                 // Digital silence: nothing was sent; the marker still tells later runs (and plans) it's checked.
@@ -331,12 +333,14 @@ pub fn process(input: &Path, output: &Path, opts: &Options, client: Option<&Clie
     if !is_transcript(input) {
         doc.media = input.file_name().map(|n| n.to_string_lossy().into_owned());
     }
-    merge::name_tracks(&mut doc, &transcript);
-    // The names the user gave win over the tracks'.
-    name_speakers(&mut doc, &layout, &opts.outputs.ass);
     if by_track {
+        merge::name_tracks(&mut doc, &transcript, &layout.speaker_names);
+        name_speakers(&mut doc, &srt::Layout::default(), &opts.outputs.ass);
         layout.speaker_names = speaker_names(&doc);
         outputs.ass.names = names_by_id(&doc);
+    } else {
+        merge::name_tracks(&mut doc, &transcript, &[]);
+        name_speakers(&mut doc, &layout, &opts.outputs.ass);
     }
     let words = soniox::words(&transcript);
     let (files, cues) = write_outputs(&targets, &doc.to_words(), &words, &doc, &layout, &outputs, hint, seed)?;
@@ -376,9 +380,16 @@ impl Wanted {
     }
 }
 
-/// [`wanted`] without the tracks an earlier run of the same job has already paid for.
+/// The most that will be sent: [`wanted`], or a track with more channels to split if the default one may turn out
+/// silent, without what an earlier run of the same job has already paid for.
 pub(crate) fn still_to_pay(input: &Path, output: &Path, opts: &Options) -> Result<Option<Wanted>> {
     let Some(mut w) = wanted(input, opts)? else { return Ok(None) };
+    if opts.audio_tracks == Choice::Default {
+        for t in &w.tracks {
+            let instead = tracks::sources(&w.tracks, &Choice::Numbers(vec![t.number]), opts.split_channels);
+            w.sources = instead.ok().filter(|s| s.len() > w.sources.len()).unwrap_or(w.sources);
+        }
+    }
     let path = partial_path(output);
     let done = Partial::read(Some(&path), input, opts);
     w.sources.retain(|s| done.get(*s).is_none());
@@ -394,8 +405,25 @@ pub(crate) fn check_saved_tracks(input: &Path, saved: &Value, opts: &Options) ->
     if made_from == w.sources {
         return Ok(());
     }
+    // Without a track asked for, another one is right too (the default was silent), split as asked.
+    if opts.audio_tracks == Choice::Default {
+        let numbers = Choice::Numbers(made_from.iter().map(|s| s.track).collect());
+        if tracks::sources(&w.tracks, &numbers, opts.split_channels).is_ok_and(|s| s == made_from) {
+            return Ok(());
+        }
+    }
     let list = made_from.iter().map(|s| s.key()).collect::<Vec<_>>().join(", ");
     bail!("the saved transcript is of audio track {list}, not of what was asked for; --force transcribes again")
+}
+
+/// [`check_saved_tracks`] for outputs that all exist: they are not "done" when they are of another track. Outputs
+/// without a saved transcript do not say what they are of.
+pub(crate) fn check_existing_tracks(input: &Path, output: &Path, opts: &Options) -> Result<()> {
+    let cache = transcript_path(output);
+    if opts.audio_tracks == Choice::Default || is_transcript(input) || !cache.is_file() {
+        return Ok(());
+    }
+    check_saved_tracks(input, &read_transcript(&cache)?, opts).with_context(|| format!("{}", cache.display()))
 }
 
 fn names_by_id(doc: &captions::capt::Doc) -> std::collections::BTreeMap<String, String> {
@@ -580,7 +608,7 @@ fn transcribe_with(
         .inspect_err(|_| pb.finish_and_clear())?;
     finish(opts, &pb, format!("extracted {} ({})", fmt_dur(audio.duration_s), fmt_size(&audio.path)));
     say_kept(opts, &audio.path);
-    if audio.peak.is_some_and(|p| p < audio::SILENCE_PEAK) {
+    if audio.is_silent() {
         return match loudest_other(input, opts, rep, tmp.path())? {
             Some(other) => other.send(input, opts, client, rep, partial),
             None => Ok(Transcribed { transcript: None, sent_s: None, tracks: Vec::new() }),
@@ -788,7 +816,16 @@ impl<'a> Partial<'a> {
         self.tracks.insert(source.key(), transcript.clone());
         let Some(path) = self.path.filter(|_| more) else { return };
         let text = json!({"job": self.job, "tracks": self.tracks}).to_string();
-        match std::fs::write(path, text) {
+        // Whole or not at all: half a file would lose the tracks it had before.
+        let write = || -> Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(
+                path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+            )?;
+            tmp.write_all(text.as_bytes())?;
+            tmp.persist(path)?;
+            Ok(())
+        };
+        match write() {
             Ok(()) => self.saved = true,
             Err(e) => log::warn!("cannot write {}: {e}", path.display()),
         }

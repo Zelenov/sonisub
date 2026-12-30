@@ -176,7 +176,10 @@ fn action(item: &Item, opts: &Options) -> (Action, usize) {
 /// What needs no Soniox; `None`: the file is transcribed.
 fn free_action(item: &Item, opts: &Options) -> Option<Action> {
     if job::missing_outputs(&item.output, &opts.formats, opts.force).is_empty() {
-        return Some(Action::Skip);
+        return Some(match job::check_existing_tracks(&item.input, &item.output, opts) {
+            Ok(()) => Action::Skip,
+            Err(e) => Action::Impossible { reason: format!("{e:#}") },
+        });
     }
     if job::is_transcript(&item.input) {
         return Some(Action::FromTranscript);

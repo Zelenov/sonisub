@@ -227,7 +227,8 @@ pub struct SegArgs {
     pub speakers_every: bool,
 
     /// Speaker names instead of "Speaker N", comma separated in order of appearance: "Eugene,Sasha". Implies
-    /// --speakers. With several audio tracks they go in the order of the tracks (in .ass the names are also the speakers' styles).
+    /// --speakers (in .ass the names are also the speakers' styles). With several audio tracks the first name is
+    /// the first track's, and so on.
     #[arg(long, value_delimiter = ',')]
     pub speaker_names: Vec<String>,
 
