@@ -8,6 +8,9 @@ How sonisub is built, tested and released.
 |---|---|
 | `src/job.rs` | **one file**: media → audio → Soniox → every output, cleanup. `job::process(input, output, &Options, client)` |
 | `src/audio.rs` | audio track → 16 kHz mono FLAC (built-in decoder or ffmpeg) |
+| `src/tracks.rs`, `src/mp4.rs` | the audio tracks of a file, and which are transcribed; names and start times from an MP4's header |
+| `src/merge.rs` | transcripts of several tracks → one: speakers per track, speech heard twice, order in time |
+| `src/partial.rs` | tracks paid for by a run that failed on a later one, for the next run |
 | `src/soniox.rs` | Soniox REST client, error types, remote cleanup guard; `soniox::words` reads a transcript as words |
 | `src/languages.rs` | language codes `-l` takes, from Soniox (`languages::fetch(client)`) |
 | `src/srt.rs`, `src/premiere.rs` | a Soniox transcript straight to SRT / Premiere Pro transcript, through `captions` |
@@ -27,7 +30,9 @@ cargo test --test live -- --ignored   # real Soniox round trip (needs SONIOX_API
 `tests/fixtures` is real Soniox output, made with Soniox TTS by `scripts/make-fixture.sh`:
 `dialog` (English voices plus a Russian and a Spanish line), `punctuation` (dense punctuation, abbreviations,
 numbers, a sentence without commas), `nospeech` (noise and music: Soniox's empty transcript), plus `noaudio.mp4`
-and `silence.m4a`. Each has the video, the transcript and expected subtitles for the default, `-u` and `-s`
+and `silence.m4a`, and the files with several tracks (`two-tracks.mp4` and `.mkv`, `silent-default.mp4`, `silent-stereo-default.mp4`,
+`dual-mono.m4a`,
+made by `scripts/make-track-fixtures.sh`). Each of the first three has the video, the transcript and expected subtitles for the default, `-u` and `-s`
 layouts, and `dialog`/`punctuation` the expected Premiere transcript. `dialog.capt` and the hand-written
 `marks.capt` have every other output; `BLESS=1 cargo test --test outputs` rewrites those. Review the diff before
 committing regenerated fixtures. `tests/render` is a copy of capt-rust's `captions-wasm/tests/cases/mod.rs` and

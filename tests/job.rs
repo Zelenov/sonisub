@@ -402,7 +402,7 @@ fn digital_silence_is_not_uploaded() {
     let out = job::process(&common::fixture("silence.m4a"), &s.srt, &options(&s.temp), Some(&client)).unwrap();
     let marker = job::transcript_path(&s.srt);
     assert!(
-        matches!(&out, Outcome::NoSpeech { marker: Some(m), cached: false, uploaded_s: None } if *m == marker),
+        matches!(&out, Outcome::NoSpeech { marker: Some(m), cached: false, uploaded_s: None, .. } if *m == marker),
         "{out:?}"
     );
     assert!(mock.calls().is_empty());
@@ -425,7 +425,7 @@ fn no_speech_leaves_a_marker_and_is_not_paid_for_twice() {
     let first = job::process(&input, &srt, &options(&s.temp), Some(&client)).unwrap();
     let marker = s.dir.path().join("nospeech.soniox.json");
     assert!(
-        matches!(&first, Outcome::NoSpeech { marker: Some(m), cached: false, uploaded_s: Some(_) } if *m == marker),
+        matches!(&first, Outcome::NoSpeech { marker: Some(m), cached: false, uploaded_s: Some(_), .. } if *m == marker),
         "{first:?}"
     );
     assert!(!srt.exists(), "no .srt for a file without speech");
@@ -435,7 +435,7 @@ fn no_speech_leaves_a_marker_and_is_not_paid_for_twice() {
     assert!(mock.calls().contains(&"POST /v1/files".to_string()));
 
     let second = job::process(&input, &srt, &options(&s.temp), Some(&client)).unwrap();
-    assert!(matches!(second, Outcome::NoSpeech { marker: Some(_), cached: true, uploaded_s: None }), "{second:?}");
+    assert!(matches!(second, Outcome::NoSpeech { marker: Some(_), cached: true, uploaded_s: None, .. }), "{second:?}");
     assert_eq!(mock.calls().len(), paid, "second run must not call Soniox");
 
     // --force asks Soniox again.
@@ -462,7 +462,7 @@ fn saved_transcript_next_to_the_output_is_reused() {
 fn transcript_input_without_words_writes_nothing() {
     let s = setup();
     let out = job::process(&common::fixture("nospeech.soniox.json"), &s.srt, &options(&s.temp), None).unwrap();
-    assert!(matches!(out, Outcome::NoSpeech { marker: None, cached: false, uploaded_s: None }), "{out:?}");
+    assert!(matches!(out, Outcome::NoSpeech { marker: None, cached: false, uploaded_s: None, .. }), "{out:?}");
     assert!(!s.srt.exists());
 }
 

@@ -21,14 +21,16 @@ use sonisub::job::{self, Outcome};
 use sonisub::languages;
 use sonisub::progress::Callback;
 use sonisub::soniox::{self, Client, api_error};
+use sonisub::tracks::{self, State, Track, Used};
 use sonisub::usage::{self, Summary};
 
-/// Prints the library's warnings (e.g. an upload that could not be deleted on Soniox) to stderr.
+/// Prints the library's warnings (e.g. an upload that could not be deleted on Soniox) to stderr; not those of the
+/// decoder, which has one about "junk" for every MP4.
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
+        metadata.level() <= log::Level::Warn && metadata.target().starts_with("sonisub")
     }
 
     fn log(&self, record: &log::Record) {
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
         Some(Command::Purge { yes, api }) => purge(&api, yes).map(|_| ExitCode::SUCCESS),
         Some(Command::Usage { days, api }) => show_usage(&api, days).map(|_| ExitCode::SUCCESS),
         Some(Command::Languages { api }) => show_languages(&api).map(|_| ExitCode::SUCCESS),
+        Some(Command::Tracks { inputs, audio }) => show_tracks(&inputs, audio),
         Some(Command::Render(args)) => render(&args).map(|_| ExitCode::SUCCESS),
         None => run(&cli.run),
     };
@@ -102,8 +105,10 @@ fn run(args: &RunArgs) -> Result<ExitCode> {
         (Some(c), true) => recent_price(c),
         _ => usage::FALLBACK_USD_PER_HOUR,
     };
-    if folder_mode || args.dry_run {
-        eprint!("{}", plan_text(&plan, &totals, price, args.dry_run, &exists_label(&args.formats)));
+    // Several tracks cost several times the file's length: said also for a single file.
+    if folder_mode || args.dry_run || totals.uploads > totals.transcribe {
+        let parts = if args.split_channels { "tracks or channels" } else { "tracks" };
+        eprint!("{}", plan_text(&plan, &totals, price, args.dry_run, &exists_label(&args.formats), parts));
     }
     if args.dry_run {
         return Ok(ExitCode::SUCCESS);
@@ -136,7 +141,7 @@ fn run(args: &RunArgs) -> Result<ExitCode> {
 
     let exists = exists_label(&args.formats);
     let mut stats = Stats::default();
-    let (mut sent_files, mut sent_audio_s) = (0usize, 0.0);
+    let (mut sent, mut sent_audio_s) = (0usize, 0.0);
     let total = plan.len();
     let run_began = Instant::now();
     for (i, planned) in plan.iter().enumerate() {
@@ -160,7 +165,7 @@ fn run(args: &RunArgs) -> Result<ExitCode> {
 
         let result = job::process(input, output, &opts, client.as_ref());
         if let Some(secs) = result.as_ref().ok().and_then(Outcome::uploaded_s) {
-            sent_files += 1;
+            sent += result.as_ref().map_or(0, Outcome::uploads);
             sent_audio_s += secs;
         }
         let fatal = result.as_ref().err().and_then(api_error).filter(|a| a.is_fatal()).map(|a| a.error_type.clone());
@@ -196,7 +201,7 @@ fn run(args: &RunArgs) -> Result<ExitCode> {
             stats.summary(&exists, interrupted().then(|| cleanup_note(args.keep_audio)), total, run_began.elapsed())
         );
     }
-    report_run_cost(client.as_ref(), &opts.reference, run_started, sent_audio_s, sent_files);
+    report_run_cost(client.as_ref(), &opts.reference, run_started, sent_audio_s, sent);
     Ok(if interrupted() {
         ExitCode::from(130)
     } else if stats.fatal {
@@ -264,7 +269,7 @@ fn exists_label(formats: &[job::Format]) -> String {
 /// One result line for the screen, one for the log.
 fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, exists: &str) -> (String, String) {
     match result {
-        Ok(Outcome::Written { files, cues, cached, .. }) => {
+        Ok(Outcome::Written { files, cues, cached, tracks, .. }) => {
             let from = if *cached {
                 stats.from_saved += 1;
                 ", from saved transcript"
@@ -274,7 +279,8 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
             };
             let what = if *cues > 0 { format!("{cues} cues") } else { "transcript".into() };
             let paths: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-            (format!("✓ {name} — {what}{from}"), format!("OK -> {} ({secs:.0}s){from}", paths.join(", ")))
+            let used = tracks_text(tracks);
+            (format!("✓ {name} — {what}{from}{used}"), format!("OK -> {} ({secs:.0}s){from}{used}", paths.join(", ")))
         }
         Ok(Outcome::Skipped { .. }) => {
             stats.skipped += 1;
@@ -284,7 +290,7 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
             stats.no_audio += 1;
             (format!("– {name} — {reason}"), format!("NO AUDIO ({reason})"))
         }
-        Ok(Outcome::NoSpeech { marker, cached, uploaded_s }) => {
+        Ok(Outcome::NoSpeech { marker, cached, uploaded_s, tracks }) => {
             stats.no_speech += 1;
             let note = match (marker, cached, uploaded_s) {
                 (_, true, _) => "checked before (--force to try again)".to_string(),
@@ -297,11 +303,14 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
                 }
                 (None, false, Some(_)) => "nothing recognised".to_string(),
             };
-            (format!("∅ {name} — no speech, {note}"), format!("NO SPEECH ({note})"))
+            let used = tracks_text(tracks);
+            (format!("∅ {name} — no speech, {note}{used}"), format!("NO SPEECH ({note}{used})"))
         }
         Err(e) if e.is::<Cancelled>() => {
             stats.cancelled += 1;
-            (format!("⏹ {name} — interrupted"), "INTERRUPTED".into())
+            // Which track it was in, when the ones before it are kept.
+            let at = if e.chain().len() > 1 { format!(": {e}") } else { String::new() };
+            (format!("⏹ {name} — interrupted{at}"), format!("INTERRUPTED{at}"))
         }
         Err(e) => {
             stats.failed += 1;
@@ -310,8 +319,41 @@ fn describe(name: &str, result: &Result<Outcome>, stats: &mut Stats, secs: f64, 
     }
 }
 
+/// "; Track 1 is silent, used Track 2 (Anna lav)": what was done with a file's audio tracks, when there is
+/// something to say.
+fn tracks_text(tracks: &[Used]) -> String {
+    let names = |want: &dyn Fn(State) -> bool| {
+        let names: Vec<&str> = tracks.iter().filter(|t| want(t.state)).map(|t| t.name.as_str()).collect();
+        (names.len(), names.join(", "))
+    };
+    let mut out = String::new();
+    for (state, verb) in [(State::Silent, "silent"), (State::Unreadable, "not readable, left out")] {
+        let (n, list) = names(&|s| s == state);
+        if n > 0 {
+            out.push_str(&format!("; {list} {} {verb}", if n == 1 { "is" } else { "are" }));
+        }
+    }
+    let (_, used) = names(&|s| matches!(s, State::Sent(_)));
+    if !used.is_empty() {
+        out.push_str(&format!("{} used {used}", if out.is_empty() { ";" } else { "," }));
+    }
+    let (n, reused) = names(&|s| s == State::Reused);
+    if n > 0 {
+        out.push_str(&format!("; {reused} from the run before, free"));
+    }
+    out
+}
+
 /// What is about to happen, before anything is uploaded.
-fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: bool, exists: &str) -> String {
+/// `parts`: what a file's several transcriptions are made from, "tracks" or, split, "channels".
+fn plan_text(
+    plan: &[batch::Planned],
+    t: &Totals,
+    usd_per_hour: f64,
+    detailed: bool,
+    exists: &str,
+    parts: &str,
+) -> String {
     let mut out = String::new();
     if detailed {
         for p in plan {
@@ -326,16 +368,28 @@ fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: b
                     format!("send {:>6} ", usage::fmt_minutes((s * 1000.0) as u64))
                 }
                 batch::Action::Transcribe { audio_s: None } => "send     ? ".to_string(),
+                batch::Action::Impossible { .. } => "cannot     ".to_string(),
             };
-            out.push_str(&format!("  {what} {name}\n"));
+            let note = match &p.action {
+                batch::Action::Impossible { reason } => format!(" — {reason}"),
+                _ if p.uploads > 1 => format!(" ({} audio {parts})", p.uploads),
+                _ => String::new(),
+            };
+            out.push_str(&format!("  {what} {name}{note}\n"));
         }
     }
     out.push_str(&format!("{} file(s):\n", plan.len()));
     if t.transcribe > 0 {
         let unknown =
             if t.unknown_length > 0 { format!(" + {} of unknown length", t.unknown_length) } else { String::new() };
+        // Which tracks are silent is only known once they are decoded.
+        let (at_most, several) = if t.uploads > t.transcribe {
+            ("up to ", format!(" in {} audio {parts} (silent ones are not sent)", t.uploads))
+        } else {
+            ("", String::new())
+        };
         out.push_str(&format!(
-            "  {:>4}  to transcribe: {} audio{unknown}, ≈ {} (at {}/h)\n",
+            "  {:>4}  to transcribe: {at_most}{} audio{several}{unknown}, ≈ {} (at {}/h)\n",
             t.transcribe,
             usage::fmt_minutes((t.audio_s * 1000.0) as u64),
             usage::fmt_usd(usd_per_hour * t.audio_s / 3600.0),
@@ -347,6 +401,7 @@ fn plan_text(plan: &[batch::Planned], t: &Totals, usd_per_hour: f64, detailed: b
         (t.from_transcript, "rebuilt from transcripts, free"),
         (t.cached_silent, "checked before, no speech"),
         (t.no_audio, "no audio track"),
+        (t.impossible, "cannot be done as asked"),
         (t.skip, &format!("{exists}, skipped (--force to redo)")),
     ] {
         if n > 0 {
@@ -477,6 +532,67 @@ fn render(args: &RenderArgs) -> Result<()> {
     let paths: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
     eprintln!("✓ {name} — {what} -> {}", paths.join(", "));
     Ok(())
+}
+
+/// `sonisub tracks`: the audio tracks of files, decoded to tell how loud they are.
+fn show_tracks(inputs: &[std::path::PathBuf], backend: sonisub::audio::Backend) -> Result<ExitCode> {
+    let items = batch::collect(inputs, &Selection::default())?;
+    if items.is_empty() {
+        bail!("no media files");
+    }
+    let mut failed = false;
+    for item in &items {
+        let pb = spinner(format!("listening to {}...", item.name), true);
+        let tracks = tracks::measure(&item.input, backend, &pb, &Default::default());
+        pb.finish_and_clear();
+        if interrupted() {
+            return Ok(ExitCode::from(130));
+        }
+        match tracks {
+            Ok(tracks) => print!("{}", tracks_table(&item.name, &tracks)),
+            Err(e) => {
+                failed = true;
+                eprintln!("✗ {} — {e:#}", item.name);
+            }
+        }
+    }
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// One file of `sonisub tracks`: columns that line up.
+fn tracks_table(name: &str, tracks: &[Track]) -> String {
+    if tracks.is_empty() {
+        return format!("{name}: no audio track\n");
+    }
+    let rows: Vec<[String; 7]> = tracks
+        .iter()
+        .map(|t| {
+            [
+                t.number.to_string(),
+                t.codec.clone(),
+                t.channels.map_or("?".into(), |c| format!("{c} ch")),
+                t.language.clone().unwrap_or_else(|| "-".into()),
+                t.duration_s.map_or("?".into(), |s| usage::fmt_minutes((s * 1000.0) as u64)),
+                match t.level {
+                    Some(l) if l.is_silent() => "silent".into(),
+                    Some(l) => format!("{:.0} dB", l.db()),
+                    None => "not readable".into(),
+                },
+                [t.title.as_deref(), t.default.then_some("(default)")]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ]
+        })
+        .collect();
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let mut out = format!("{name}\n");
+    for r in &rows {
+        let line: Vec<String> = r.iter().enumerate().map(|(i, c)| format!("{c:<w$}", w = width(i))).collect();
+        out.push_str(&format!("  {}\n", line.join("  ").trim_end()));
+    }
+    out
 }
 
 fn show_languages(api: &ApiArgs) -> Result<()> {

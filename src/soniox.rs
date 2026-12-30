@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 
 use crate::cancel::{CancelToken, Cancelled};
 
+/// Marks a token of the worse copy of speech heard on two tracks ([`crate::merge`]); readers leave it out.
+pub(crate) const DUPLICATE: &str = "duplicate";
+
 /// The Soniox REST API.
 pub const DEFAULT_BASE: &str = "https://api.soniox.com/v1";
 
@@ -437,10 +440,19 @@ pub fn words(transcript: &Value) -> Vec<Word> {
 /// A Soniox transcript's tokens as words with their pieces, joined as [`words`] joins them: each
 /// piece keeps its token's text, start and confidence.
 pub fn spoken(transcript: &Value) -> Vec<Spoken> {
-    let mut out: Vec<Spoken> = Vec::new();
+    word_tokens(transcript).iter().map(|tokens| spoken_word(tokens)).collect()
+}
+
+/// The tokens of every word. Audio events, translations and the worse copies of speech heard on two tracks
+/// ([`crate::merge`]) are left out.
+pub(crate) fn word_tokens(transcript: &Value) -> Vec<Vec<&Value>> {
+    let mut out: Vec<Vec<&Value>> = Vec::new();
     let mut space = false;
     for t in transcript["tokens"].as_array().into_iter().flatten() {
-        if t["is_audio_event"].as_bool() == Some(true) || t["translation_status"].as_str() == Some("translation") {
+        if t["is_audio_event"].as_bool() == Some(true)
+            || t["translation_status"].as_str() == Some("translation")
+            || t[DUPLICATE].as_bool() == Some(true)
+        {
             continue;
         }
         let text = t["text"].as_str().unwrap_or_default();
@@ -448,24 +460,30 @@ pub fn spoken(transcript: &Value) -> Vec<Spoken> {
             space = true;
             continue;
         }
-        let (start, end) = (t["start_ms"].as_u64().unwrap_or(0), t["end_ms"].as_u64().unwrap_or(0));
-        let speaker = t["speaker"].as_str().map(str::to_string);
-        let confidence = t["confidence"].as_f64().unwrap_or(1.0);
         let new_word = space || text.starts_with(char::is_whitespace);
         space = text.ends_with(char::is_whitespace);
-        let piece = SpokenPiece { text: text.trim().to_string(), start, confidence };
         match out.last_mut() {
-            Some(w) if !new_word && w.speaker == speaker => {
-                w.pieces.push(piece);
-                w.end = end;
-            }
-            _ => {
-                let language = t["language"].as_str().map(str::to_string);
-                out.push(Spoken { pieces: vec![piece], end, speaker, language });
-            }
+            Some(w) if !new_word && w[0]["speaker"].as_str() == t["speaker"].as_str() => w.push(t),
+            _ => out.push(vec![t]),
         }
     }
     out
+}
+
+/// One word of [`word_tokens`].
+pub(crate) fn spoken_word(tokens: &[&Value]) -> Spoken {
+    let pieces = tokens.iter().map(|t| SpokenPiece {
+        text: t["text"].as_str().unwrap_or_default().trim().to_string(),
+        start: t["start_ms"].as_u64().unwrap_or(0),
+        confidence: t["confidence"].as_f64().unwrap_or(1.0),
+    });
+    let text = |v: Option<&&Value>, key: &str| v.and_then(|t| t[key].as_str()).map(str::to_string);
+    Spoken {
+        pieces: pieces.collect(),
+        end: tokens.last().and_then(|t| t["end_ms"].as_u64()).unwrap_or(0),
+        speaker: text(tokens.first(), "speaker"),
+        language: text(tokens.first(), "language"),
+    }
 }
 
 /// A Soniox transcript as a CAPT file. Its id is the transcription id, so Premiere ids made from the

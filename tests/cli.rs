@@ -389,3 +389,52 @@ fn render_capt_in_the_library_writes_what_sonisub_render_writes() {
     let err = format!("{err:#}");
     assert!(err.contains("bad.capt is not a valid CAPT file") && err.contains("line 4"), "{err}");
 }
+
+#[test]
+fn tracks_lists_the_audio_tracks_in_columns() {
+    let run = |file: &str| sonisub(&["tracks".as_ref(), common::fixture(file).as_os_str()]).output().unwrap();
+    let out = run("two-tracks.mp4");
+    assert_eq!(plain(&out), "");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "two-tracks.mp4");
+    assert!(
+        lines[1].starts_with("  1  aac  1 ch  eng  0:03  -") && lines[1].ends_with(" dB  Anna lav (default)"),
+        "{text}"
+    );
+    assert!(lines[2].starts_with("  2  aac  1 ch  rus  0:02  -") && lines[2].ends_with(" dB  Bob lav"), "{text}");
+    let silent = String::from_utf8(run("silent-default.mp4").stdout).unwrap();
+    assert!(silent.contains("  1  aac  1 ch  -  0:03  silent  (default)"), "{silent}");
+    assert_eq!(String::from_utf8(run("noaudio.mp4").stdout).unwrap(), "noaudio.mp4: no audio track\n");
+    let missing = run("nope.mp4");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(plain(&missing).contains("cannot open"));
+}
+
+#[test]
+fn several_tracks_show_their_cost_first_and_what_was_done_with_them() {
+    let run = |fixture: &str, extra: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("clip.mp4");
+        std::fs::copy(common::fixture(fixture), &input).unwrap();
+        let mock = MockSoniox::happy(common::transcript());
+        let mut args: Vec<&std::ffi::OsStr> = vec![input.as_os_str()];
+        let fixed = ["--api-key", "k", "--api-url", mock.url.as_str(), "--poll", "0.2"];
+        args.extend(fixed.iter().chain(extra).map(std::ffi::OsStr::new));
+        let out = sonisub(&args).output().unwrap();
+        (out.status.success(), plain(&out))
+    };
+    let (ok, err) = run("two-tracks.mp4", &["--audio-track", "2,1"]);
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("1  to transcribe: up to 0:05 audio in 2 audio tracks (silent ones are not sent), ≈ $"),
+        "{err}"
+    );
+    assert!(err.contains("; used Track 1 (Anna lav), Track 2 (Bob lav)"), "{err}");
+    let (ok, err) = run("silent-default.mp4", &["--audio", "native"]);
+    assert!(ok && err.contains("; Track 1 is silent, used Track 3"), "{err}");
+    let (ok, err) = run("two-tracks.mp4", &["--audio-track", "3"]);
+    assert!(!ok && err.contains("no audio track 3: the file has 2"), "{err}");
+    let (_, err) = run("two-tracks.mp4", &["--audio-track", "all", "-n"]);
+    assert!(err.contains("clip.mp4 (2 audio tracks)"), "{err}");
+}
